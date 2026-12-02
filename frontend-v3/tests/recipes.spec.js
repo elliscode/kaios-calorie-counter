@@ -246,3 +246,100 @@ test('required fields: recipe name, at least one ingredient, and a positive serv
   await page.locator('#btn-recipe-submit').click();
   await expect(page.locator('#panel-recipe-builder')).toHaveAttribute('active', 'true');
 });
+
+test('an optional total weight adds a "g" serving with the whole batch\'s totals, alongside the normal per-serving one', async ({ page }) => {
+  await goToSearchFromDiary(page);
+  await page.fill('#input-search', 'zzz');
+  await page.waitForTimeout(250);
+  await page.locator('#panel-search .search-row.add-new-recipe').click();
+  await page.fill('#input-recipe-name', 'Weighed Recipe');
+  // Apple, Raw "1 medium" = 95 cal, 0.3 fat, 25 carbs, 0.5 protein.
+  await addIngredient(page, 'apple', 'Apple, Raw', '1 medium', 1);
+  await page.fill('#input-recipe-servings-count', '2'); // bakes to 47.5 cal/serving
+  await page.fill('#input-recipe-total-grams', '300');
+  await page.locator('#btn-recipe-submit').click();
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+
+  var recipe = await page.evaluate(function () {
+    return new Promise(function (resolve) {
+      window.dbGetAllFoods(function (foods) {
+        resolve(foods.filter(function (f) { return f.name === 'Weighed Recipe'; })[0]);
+      });
+    });
+  });
+  expect(recipe.servings).toEqual([
+    { name: 'serving', quantity: 1, calories: 47.5, fat: 0.15, carbohydrates: 12.5, protein: 0.25, caffeine: 0, fiber: 2.2, sugars: 9.5 },
+    { name: 'g', quantity: 300, calories: 95, fat: 0.3, carbohydrates: 25, protein: 0.5, caffeine: 0, fiber: 4.4, sugars: 19 }
+  ]);
+});
+
+test('leaving the total weight blank does not add a "g" serving', async ({ page }) => {
+  await goToSearchFromDiary(page);
+  await page.fill('#input-search', 'zzz');
+  await page.waitForTimeout(250);
+  await page.locator('#panel-search .search-row.add-new-recipe').click();
+  await page.fill('#input-recipe-name', 'Unweighed Recipe');
+  await addIngredient(page, 'apple', 'Apple, Raw', '1 medium', 1);
+  await page.fill('#input-recipe-servings-count', '1');
+  await page.locator('#btn-recipe-submit').click();
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+
+  var recipe = await page.evaluate(function () {
+    return new Promise(function (resolve) {
+      window.dbGetAllFoods(function (foods) {
+        resolve(foods.filter(function (f) { return f.name === 'Unweighed Recipe'; })[0]);
+      });
+    });
+  });
+  expect(recipe.servings.length).toBe(1);
+  expect(recipe.servings[0].name).toBe('serving');
+});
+
+test('a non-positive total weight is rejected instead of silently ignored', async ({ page }) => {
+  await goToSearchFromDiary(page);
+  await page.fill('#input-search', 'zzz');
+  await page.waitForTimeout(250);
+  await page.locator('#panel-search .search-row.add-new-recipe').click();
+  await page.fill('#input-recipe-name', 'Bad Weight Recipe');
+  await addIngredient(page, 'apple', 'Apple, Raw', '1 medium', 1);
+  await page.fill('#input-recipe-servings-count', '1');
+  await page.fill('#input-recipe-total-grams', '0');
+  await page.locator('#btn-recipe-submit').click();
+  await expect(page.locator('#panel-recipe-builder')).toHaveAttribute('active', 'true'); // rejected, not submitted
+});
+
+test('a recipe with a weight option still defaults to "1 serving" (not the full weight) the first time it\'s added', async ({ page }) => {
+  await goToSearchFromDiary(page);
+  await page.fill('#input-search', 'zzz');
+  await page.waitForTimeout(250);
+  await page.locator('#panel-search .search-row.add-new-recipe').click();
+  await page.fill('#input-recipe-name', 'Default Serving Recipe');
+  await addIngredient(page, 'apple', 'Apple, Raw', '1 medium', 1);
+  await page.fill('#input-recipe-servings-count', '1');
+  await page.fill('#input-recipe-total-grams', '500');
+  await page.locator('#btn-recipe-submit').click();
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+  // Logged automatically on creation, via the "serving" unit at quantity 1
+  // — not "g" at 500. Scoped to #panel-diary — .food-row-serving is also
+  // used by the Recipe Builder's own (still-in-DOM, just inactive)
+  // ingredient rows.
+  await expect(page.locator('#panel-diary .food-row-serving')).toHaveText('1 serving');
+
+  // Creating it already remembered "serving" as the last-used choice —
+  // isolate the actual thing that changed (defaultServingForFood's g-vs-
+  // serving fallback when there's genuinely no usage history yet) directly,
+  // rather than relying on that remembered choice to happen to agree.
+  var result = await page.evaluate(function () {
+    var recipe = state.allFoods.filter(function (f) { return f.name === 'Default Serving Recipe'; })[0];
+    delete state.lastServings[recipe.id];
+    var def = defaultServingForFood(recipe);
+    return { name: def.serving.name, quantity: def.quantity };
+  });
+  expect(result).toEqual({ name: 'serving', quantity: 1 });
+
+  // The "g" option is still available if you want to log by weight instead.
+  await page.locator('.food-row', { hasText: 'Default Serving Recipe' }).first().click();
+  await expect(page.locator('#panel-servings')).toHaveAttribute('active', 'true');
+  var servingOptions = await page.locator('#input-serving-name option').allTextContents();
+  expect(servingOptions).toEqual(['serving', 'g']);
+});

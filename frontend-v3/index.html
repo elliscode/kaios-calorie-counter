@@ -11,14 +11,14 @@
   <meta property="og:description" content="Track your daily intake across devices">
   <meta property="og:image" content="https://calories.elliscode.com/img/banner-og.png">
 
-  <link rel="stylesheet" href="css/root.css?v=3.0.47">
-  <link rel="stylesheet" href="css/header.css?v=3.0.47">
-  <link rel="stylesheet" href="css/softkey.css?v=3.0.47">
-  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.47">
-  <link rel="stylesheet" href="css/input.css?v=3.0.47">
-  <link rel="stylesheet" href="css/list.css?v=3.0.47">
-  <link rel="stylesheet" href="css/sheet.css?v=3.0.47">
-  <link rel="stylesheet" href="css/loader.css?v=3.0.47">
+  <link rel="stylesheet" href="css/root.css?v=3.0.48">
+  <link rel="stylesheet" href="css/header.css?v=3.0.48">
+  <link rel="stylesheet" href="css/softkey.css?v=3.0.48">
+  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.48">
+  <link rel="stylesheet" href="css/input.css?v=3.0.48">
+  <link rel="stylesheet" href="css/list.css?v=3.0.48">
+  <link rel="stylesheet" href="css/sheet.css?v=3.0.48">
+  <link rel="stylesheet" href="css/loader.css?v=3.0.48">
 </head>
 <body>
   <div id="root">
@@ -320,6 +320,15 @@
         <div class="input-wrap">
           <input id="input-recipe-servings-count" type="tel" inputmode="decimal" placeholder=" " nav-selectable="true">
           <label for="input-recipe-servings-count">Servings (this recipe makes)</label>
+        </div>
+
+        <!-- Optional — when set, the recipe also gets a "g" serving option
+             (alongside its normal "serving" unit) equal to the whole
+             batch's weight/nutrition, so it can be logged by weight
+             instead of by serving count. See submitRecipe() in app.js. -->
+        <div class="input-wrap">
+          <input id="input-recipe-total-grams" type="tel" inputmode="decimal" placeholder=" " nav-selectable="true">
+          <label for="input-recipe-total-grams">Total weight of recipe (g) — optional</label>
         </div>
 
         <p class="hint">Per serving</p>
@@ -656,6 +665,6 @@
 
   </div>
   <script src="js/vendor/zxing.min.js"></script>
-  <script src="app.js?v=3.0.47"></script>
+  <script src="app.js?v=3.0.48"></script>
 </body>
 </html>

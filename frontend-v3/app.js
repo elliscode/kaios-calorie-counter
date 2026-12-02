@@ -20,7 +20,7 @@ var GET_SHARED_RECIPE_URL = API_HOST + '/recipes/shared';
 // so a device that's been offline a while doesn't hang onto dead rows any
 // longer than the server would anyway.
 var TOMBSTONE_RETENTION_DAYS = 120;
-var APP_VERSION = '3.0.47';
+var APP_VERSION = '3.0.48';
 
 var SUMMARY_KEYS = ['calories', 'fat', 'carbohydrates', 'protein', 'caffeine', 'alcohol'];
 var NON_NUTRIENT_KEYS = [
@@ -2788,7 +2788,14 @@ function defaultServingForFood(food) {
     var match = food.servings.filter(function (s) { return s.name === last.servingName; })[0];
     if (match) return { serving: match, quantity: last.quantity };
   }
-  var base = food.servings.filter(function (s) { return s.name === 'g'; })[0] || food.servings[0];
+  // The "g" preference below exists for real foods, where it's a sensible
+  // small per-gram amount. For a recipe it would instead mean "the whole
+  // batch" (see submitRecipe()'s optional total-weight serving) — servings[0]
+  // is always its normal "1 serving" baked entry, a much saner first-time
+  // default than defaulting straight to the full batch weight.
+  var base = food.type === 'recipe'
+    ? food.servings[0]
+    : (food.servings.filter(function (s) { return s.name === 'g'; })[0] || food.servings[0]);
   return { serving: base, quantity: base.quantity };
 }
 
@@ -3794,6 +3801,7 @@ function showRecipeBuilderPanel(prefillName) {
   document.getElementById('recipe-builder-title').textContent = 'New Recipe';
   document.getElementById('input-recipe-name').value = prefillName || '';
   document.getElementById('input-recipe-servings-count').value = '1';
+  document.getElementById('input-recipe-total-grams').value = '';
   renderRecipeIngredientsList();
   showPanel('panel-recipe-builder');
 }
@@ -3822,6 +3830,10 @@ function showRecipeBuilderPanelForEdit(recipe) {
   document.getElementById('recipe-builder-title').textContent = 'Edit Recipe';
   document.getElementById('input-recipe-name').value = recipe.name;
   document.getElementById('input-recipe-servings-count').value = formatQty(recipe.servingsCount || 1);
+  // The total-weight field isn't stored separately — it's implicit in
+  // whichever serving (if any) is named "g" (see submitRecipe()).
+  var gramsServing = (recipe.servings || []).filter(function (s) { return s.name === 'g'; })[0];
+  document.getElementById('input-recipe-total-grams').value = gramsServing ? formatQty(gramsServing.quantity) : '';
   renderRecipeIngredientsList();
   showPanel('panel-recipe-builder');
 }
@@ -3959,6 +3971,8 @@ wireAdvanceOnEnter(document.getElementById('input-recipe-name'), recipeBuilderCe
 wireNumericField(document.getElementById('input-recipe-servings-count'));
 wireAdvanceOnEnter(document.getElementById('input-recipe-servings-count'), recipeBuilderCenterAction);
 document.getElementById('input-recipe-servings-count').addEventListener('input', renderRecipePreview);
+wireNumericField(document.getElementById('input-recipe-total-grams'));
+wireAdvanceOnEnter(document.getElementById('input-recipe-total-grams'), recipeBuilderCenterAction);
 document.getElementById('btn-recipe-submit').addEventListener('click', submitRecipe);
 
 function recipeBuilderCenterAction() {
@@ -3973,9 +3987,16 @@ function submitRecipe() {
   var servingsCount = parseFloat(document.getElementById('input-recipe-servings-count').value);
   var ingredients = state.recipeBuilder.ingredients;
 
+  // Optional — empty is fine (no weight-based serving added), but a
+  // non-empty value that isn't a valid positive number is rejected rather
+  // than silently ignored.
+  var totalGramsRaw = document.getElementById('input-recipe-total-grams').value.trim();
+  var totalGrams = totalGramsRaw ? parseFloat(totalGramsRaw) : null;
+
   if (!name) { showStatus('Recipe name is required', true); return; }
   if (!ingredients.length) { showStatus('Add at least one ingredient', true); return; }
   if (!servingsCount || servingsCount <= 0) { showStatus('Enter how many servings this makes', true); return; }
+  if (totalGramsRaw && (!totalGrams || totalGrams <= 0)) { showStatus('Total weight must be a positive number', true); return; }
 
   // Same computation the live preview above already showed — degrades
   // gracefully (skipped, not blocked) if a food/serving vanished locally
@@ -3987,13 +4008,25 @@ function submitRecipe() {
   var bakedServing = { name: 'serving', quantity: 1 };
   Object.keys(totals).forEach(function (key) { bakedServing[key] = round2(totals[key] / servingsCount); });
 
+  var recipeServings = [bakedServing];
+  if (totalGrams) {
+    // Represents eating the whole batch — quantity is the full weight, so
+    // the values here are the recipe's raw totals, not divided by
+    // servingsCount the way bakedServing's are. buildDiaryEntry's own
+    // scale-by-quantity-ratio math (qty / servingObj.quantity) handles any
+    // partial amount from there, same as it does for any other food.
+    var gramsServing = { name: 'g', quantity: totalGrams };
+    Object.keys(totals).forEach(function (key) { gramsServing[key] = round2(totals[key]); });
+    recipeServings.push(gramsServing);
+  }
+
   var editingId = state.recipeBuilder.editingId;
   var id = editingId || generateGuid();
   var recipe = {
     id: id,
     name: name,
     type: 'recipe',
-    servings: [bakedServing],
+    servings: recipeServings,
     ingredients: ingredients,
     servingsCount: servingsCount,
     source: 'local',
