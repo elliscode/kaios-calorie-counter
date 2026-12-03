@@ -9,7 +9,7 @@ A calorie-counting app for KaiOS feature phones, backed by a food catalog seeded
 | `frontend-v3/` | The KaiOS app itself — plain JS, no framework, no build step. See `frontend-v3/README.md`. |
 | `backend/` | The Lambda API (accounts, sync, catalog submission/moderation) + DynamoDB + the one-time data-prep scripts that built the seed catalog. See `backend/README.md`. |
 | `s3/` | Static hosting root for the deployed app, the food catalog data files/manifest, and the admin review tool (`admin.html`). |
-| `notes/` | Ad-hoc investigation writeups (e.g. a fetch-vs-XHR CORS debugging session on real hardware). |
+| `docs/` | Plans and investigation writeups, file names prefixed with the date they were added: the Food Chain product direction and food data model, a fetch-vs-XHR CORS debugging session on real hardware, the barcode table design. |
 | `art/` | Icon/branding source assets. |
 
 ## Features
