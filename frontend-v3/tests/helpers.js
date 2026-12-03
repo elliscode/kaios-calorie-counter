@@ -18,6 +18,17 @@ const path = require('path');
 // then reload mid-test to check it persisted — an unconditional
 // localStorage.setItem here would silently stomp that real change back to
 // the seed on every such reload).
+// Seeds a fake CSRF token once per tab (sessionStorage guards reloads, so a
+// test that logs out and reloads stays logged out).
+async function seedLoggedIn(page) {
+  await page.addInitScript(function () {
+    if (localStorage.getItem('csrf') === null && !sessionStorage.getItem('csrfSeeded')) {
+      localStorage.setItem('csrf', 'test-csrf');
+      sessionStorage.setItem('csrfSeeded', '1');
+    }
+  });
+}
+
 async function mockDataHost(page, opts) {
   opts = opts || {};
   var afterAddFood = 'afterAddFood' in opts ? opts.afterAddFood : 'direct';
@@ -32,6 +43,20 @@ async function mockDataHost(page, opts) {
       if (localStorage.getItem('mealsEnabled') === null) localStorage.setItem('mealsEnabled', val);
     }, mealsEnabled);
   }
+  // `opts.loggedIn` (default true) seeds a fake CSRF token — the app now
+  // requires login for everything, so without one every test would land on
+  // the login screen. Pass `{ loggedIn: false }` to start logged out. Same
+  // "only if unset" rule as mealsEnabled, so a test that logs out and
+  // reloads stays logged out.
+  var loggedIn = 'loggedIn' in opts ? opts.loggedIn : true;
+  if (loggedIn) await seedLoggedIn(page);
+  // Catch-all for every API call (login means boot-time sync, account
+  // refresh, etc. now always fire) — aborted, which the app treats as a
+  // non-fatal network error. Registered first so any test's own, more
+  // specific page.route('https://api.calories.elliscode.com/...') wins.
+  await page.route('https://api.calories.elliscode.com/**', function (route) {
+    route.abort();
+  });
   await page.route('https://calories.elliscode.com/manifest.json', function (route) {
     route.fulfill({ path: path.join(__dirname, 'fixtures/manifest.json') });
   });
@@ -96,6 +121,7 @@ async function scanBarcode(page, upc, format) {
 }
 
 module.exports = {
+  seedLoggedIn: seedLoggedIn,
   mockDataHost: mockDataHost,
   pressSoftKey: pressSoftKey,
   goToSearchFromDiary: goToSearchFromDiary,

@@ -2,23 +2,24 @@ const { test, expect } = require('@playwright/test');
 const { mockDataHost, pressSoftKey } = require('./helpers');
 
 test.beforeEach(async ({ page }) => {
-  await mockDataHost(page);
+  await mockDataHost(page, { loggedIn: false });
 });
 
+// Login is required for everything, so a logged-out launch lands straight
+// on the email screen.
 async function goToLogin(page) {
   await page.goto('/');
-  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
-  await pressSoftKey(page, 'SoftRight');
-  await expect(page.locator('#panel-options')).toHaveAttribute('active', 'true');
-  await page.locator('#opt-login').click();
   await expect(page.locator('#panel-login-email')).toHaveAttribute('active', 'true');
 }
 
-test('logged out shows a red (not green) header dot labeled "Logged Out"', async ({ page }) => {
-  await page.goto('/');
-  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
-  await expect(page.locator('#panel-diary .auth-dot')).not.toHaveClass(/auth-dot-on/);
-  await expect(page.locator('#panel-diary .auth-status-text')).toHaveText('Logged Out');
+test('logged out lands on the login screen, with no Back and a red "Logged Out" dot', async ({ page }) => {
+  await goToLogin(page);
+  await expect(page.locator('#sk-left')).toHaveText('');
+  await expect(page.locator('#panel-login-email .auth-dot')).not.toHaveClass(/auth-dot-on/);
+  await expect(page.locator('#panel-login-email .auth-status-text')).toHaveText('Logged Out');
+  // SoftLeft does nothing — there's nowhere to go back to.
+  await pressSoftKey(page, 'SoftLeft');
+  await expect(page.locator('#panel-login-email')).toHaveAttribute('active', 'true');
 });
 
 test('OTP request -> verify -> csrf persisted -> dot turns green', async ({ page }) => {
@@ -47,9 +48,9 @@ test('OTP request -> verify -> csrf persisted -> dot turns green', async ({ page
   await page.fill('#input-login-otp', '123456');
   await page.locator('#input-login-otp').press('Enter');
 
-  await expect(page.locator('#panel-options')).toHaveAttribute('active', 'true');
-  await expect(page.locator('#panel-options .auth-dot')).toHaveClass(/auth-dot-on/);
-  await expect(page.locator('#panel-options .auth-status-text')).toHaveText('Logged In');
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+  await expect(page.locator('#panel-diary .auth-dot')).toHaveClass(/auth-dot-on/);
+  await expect(page.locator('#panel-diary .auth-status-text')).toHaveText('Logged In');
   var csrf = await page.evaluate(function () { return localStorage.getItem('csrf'); });
   expect(csrf).toBe('abc123');
   var everLoggedIn = await page.evaluate(function () { return localStorage.getItem('everLoggedIn'); });
@@ -106,7 +107,7 @@ test('the privacy link opens an explanatory sheet', async ({ page }) => {
   await expect(page.locator('#sheet-note')).toContainText('cryptographic hash');
 });
 
-test('logging out flips the dot back to red and clears csrf', async ({ page }) => {
+test('logging out returns to the login screen and clears csrf', async ({ page }) => {
   await page.addInitScript(function () {
     localStorage.setItem('csrf', 'existing-token');
     localStorage.setItem('everLoggedIn', 'true');
@@ -121,7 +122,21 @@ test('logging out flips the dot back to red and clears csrf', async ({ page }) =
   await expect(page.locator('#sheet')).toHaveAttribute('active', 'true');
   await page.locator('#sheet-ul .list-row').filter({ hasText: /^Log Out$/ }).click();
 
-  await expect(page.locator('#panel-options .auth-dot')).not.toHaveClass(/auth-dot-on/);
+  await expect(page.locator('#panel-login-email')).toHaveAttribute('active', 'true');
+  await expect(page.locator('#panel-login-email .auth-dot')).not.toHaveClass(/auth-dot-on/);
+  var csrf = await page.evaluate(function () { return localStorage.getItem('csrf'); });
+  expect(csrf).toBeNull();
+});
+
+test('a 403 from an authenticated call (expired session) sends the user to the login screen', async ({ page }) => {
+  await page.addInitScript(function () { localStorage.setItem('csrf', 'stale-token'); });
+  await page.route('https://api.calories.elliscode.com/search', function (route) {
+    route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ message: 'Your session has expired, please log in' }) });
+  });
+  await page.goto('/');
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+  await page.locator('#btn-diary-add-food').click(); // opening Search fires the warm /search call
+  await expect(page.locator('#panel-login-email')).toHaveAttribute('active', 'true');
   var csrf = await page.evaluate(function () { return localStorage.getItem('csrf'); });
   expect(csrf).toBeNull();
 });

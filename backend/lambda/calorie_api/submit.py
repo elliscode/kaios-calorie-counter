@@ -7,7 +7,7 @@ from .utils import (
     dynamo,
     TABLE_NAME,
     GUID_REGEX,
-    optionally_authenticate_user,
+    authenticate_user,
     load_encrypted_collection,
     store_encrypted_collection,
     decimal_to_number,
@@ -17,12 +17,10 @@ from .utils import (
 SUBMISSION_TTL_SECONDS = 30 * 24 * 60 * 60  # 30 days
 
 
-# Anonymous submission is allowed on purpose — admin review is the actual
-# spam gate on the moderation queue, not login. When a valid session *is*
-# present, the submission still gets attached to that account (userId below,
-# plus the user_foods dual-write) so it's usable from other devices too;
-# without one, it's just a local-only food until an admin approves+exports it.
-@optionally_authenticate_user
+# Login required. Admin review is still the gate on the shared catalog;
+# the submission is also attached to the account (userId below, plus the
+# user_foods dual-write) so it's usable from the user's other devices.
+@authenticate_user
 def submit_food_route(event, user_id, body):
     food_id = (body.get("id") or "").strip()
     name = (body.get("name") or "").strip()
@@ -79,30 +77,26 @@ def submit_food_route(event, user_id, body):
     # Dual-purpose: this same food also lands in the submitter's own synced
     # foods collection, immediately usable from their account on any device —
     # independent of whether an admin ever approves it into the shared
-    # catalog above. Only when actually logged in — an anonymous submitter
-    # has no account to sync to; their copy already exists purely locally
-    # (see frontend-v3/app.js's submitNewFood, which writes it to IndexedDB
-    # unconditionally before ever calling this route).
-    if user_id:
-        user_foods = load_encrypted_collection("user_foods", user_id)
-        user_foods[food_id] = {
-            "name": name,
-            "servings": decimal_to_number(servings),
-            "updated": int(time.time()),
-            "deleted": False,
-        }
-        store_encrypted_collection("user_foods", user_id, user_foods)
+    # catalog above.
+    user_foods = load_encrypted_collection("user_foods", user_id)
+    user_foods[food_id] = {
+        "name": name,
+        "servings": decimal_to_number(servings),
+        "updated": int(time.time()),
+        "deleted": False,
+    }
+    store_encrypted_collection("user_foods", user_id, user_foods)
 
     return format_response(event=event, http_code=200, body={"id": food_id}, log_this=False)
 
 
-# Cheap insurance against abuse on a route with no login gate — same
+# Cheap insurance against abuse — same
 # reasoning as sync.py's MAX_SYNC_BODY_BYTES/MAX_SYNC_ITEMS: generous for
 # real usage, just bounds how much garbage a single request can write.
 MAX_UPC_MAPPING_FIELD_LENGTH = 300
 
 
-# Anonymous, end-user-facing equivalent of admin.py's add_upc_mapping_route —
+# End-user-facing equivalent of admin.py's add_upc_mapping_route —
 # reached from the app's "Match this barcode to an existing food" flow
 # (frontend-v3/app.js) when a scanned UPC has no already-known local
 # mapping. Writes into the exact same "upc_mapping" pending-review queue
@@ -115,9 +109,9 @@ MAX_UPC_MAPPING_FIELD_LENGTH = 300
 # to check them against (the catalog only ever exists as static exported
 # JSON, never re-imported into DynamoDB). The one thing genuinely worth
 # adding beyond that admin-only route's own validation is a bound on field
-# lengths, since this version is reachable by anyone, not just the one
-# logged-in admin.
-@optionally_authenticate_user
+# lengths, since this version is reachable by any logged-in user, not just
+# the admin.
+@authenticate_user
 def submit_upc_mapping_route(event, user_id, body):
     upc = str(body.get("upc") or "").strip()
     food_id = str(body.get("foodId") or "").strip()

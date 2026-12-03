@@ -717,26 +717,52 @@ def authenticate_user(func):
     return wrapper_func
 
 
-# Same session/CSRF validation as authenticate_user, but a missing or invalid
-# session just means user_id=None rather than a 403 — for routes that work
-# fine anonymously (see submit_food_route) but still attach the submission
-# to an account when a valid one is present, e.g. to dual-write into that
-# user's own synced foods. Never deletes/invalidates a token on a bad CSRF
-# here (unlike authenticate_user) — a route that tolerates no session at all
-# shouldn't punish a merely-stale one either, since there's nothing gated
-# behind it to protect.
-def optionally_authenticate_user(func):
-    def wrapper_func(*args, **kwargs):
-        event = args[0]
-        cookie = find_user_cookie(get_cookies(event))
-        body = parse_body(event.get("body"))
-        csrf_token = body.get("csrf")
-        token_data = get_user_token(cookie) if cookie else None
-        user_id = None
-        if token_data and token_data["expiration"] >= int(time.time()):
-            active_tokens = get_user_active_tokens(token_data["user_id"])
-            if token_data["key2"] in active_tokens["tokens"] and csrf_token == token_data["csrf"]:
-                user_id = token_data["user_id"]
+# --- Paid tier --------------------------------------------------------------
+# Same shape as one-and-done-cloud's account item (see its
+# docs/2026_10_17_004_STRIPE_PLAN.md): one "user_account" item per user,
+# whose `tier` will eventually be set only by the Stripe webhook. Until that
+# lands, `tier` is set by hand (backend/scripts/set-tier.sh) and the whole
+# check is off unless PAYWALL_ENABLED=true, so everyone gets paid features.
+PAYWALL_ENABLED = os.environ.get("PAYWALL_ENABLED", "false").lower() == "true"
+
+
+def get_user_tier(user_id):
+    result = dynamo.get_item(
+        TableName=TABLE_NAME, Key=python_obj_to_dynamo_obj({"key1": "user_account", "key2": user_id})
+    )
+    if "Item" not in result:
+        return "free"
+    return dynamo_obj_to_python_obj(result["Item"]).get("tier") or "free"
+
+
+# Direct-invoke admin hook (not reachable through API Gateway — only an
+# IAM-authorized `aws lambda invoke`, see backend/scripts/set-tier.sh).
+# Looks the user up by email without creating one.
+def set_user_tier_by_email(email, tier):
+    if tier not in ("paid", "free"):
+        return {"ok": False, "error": "tier must be paid or free"}
+    result = dynamo.get_item(
+        Key=python_obj_to_dynamo_obj({"key1": "user_email", "key2": hash_email(email.strip().lower())}),
+        TableName=TABLE_NAME,
+    )
+    if "Item" not in result:
+        return {"ok": False, "error": "no account for that email"}
+    user_id = dynamo_obj_to_python_obj(result["Item"])["user_id"]
+    dynamo.update_item(
+        TableName=TABLE_NAME,
+        Key=python_obj_to_dynamo_obj({"key1": "user_account", "key2": user_id}),
+        UpdateExpression="SET tier = :t",
+        ExpressionAttributeValues=python_obj_to_dynamo_obj({":t": tier}),
+    )
+    return {"ok": True, "user_id": user_id, "tier": tier}
+
+
+# Stack *under* @authenticate_user — wraps a (event, user_id, body) route and
+# returns 402 for a non-paid account when the paywall is on.
+def require_paid(func):
+    def wrapper_func(event, user_id, body):
+        if PAYWALL_ENABLED and get_user_tier(user_id) != "paid":
+            return format_response(event=event, http_code=402, body="This feature is part of the paid plan")
         return func(event, user_id, body)
 
     return wrapper_func

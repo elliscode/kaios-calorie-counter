@@ -15,12 +15,13 @@ var SYNC_DIARY_URL = API_HOST + '/sync/diary';
 var SYNC_PREFERENCES_URL = API_HOST + '/sync/preferences';
 var SHARE_RECIPE_URL = API_HOST + '/recipes/share';
 var GET_SHARED_RECIPE_URL = API_HOST + '/recipes/shared';
+var VOICE_LOG_URL = API_HOST + '/voice/log';
 // Must track backend/lambda/calorie_api/sync.py's DELETED_ITEM_RETENTION_DAYS —
 // local tombstones are purged on the same schedule the server purges its own,
 // so a device that's been offline a while doesn't hang onto dead rows any
 // longer than the server would anyway.
 var TOMBSTONE_RETENTION_DAYS = 120;
-var APP_VERSION = '3.0.48';
+var APP_VERSION = '3.0.50';
 
 var SUMMARY_KEYS = ['calories', 'fat', 'carbohydrates', 'protein', 'caffeine', 'alcohol'];
 var NON_NUTRIENT_KEYS = [
@@ -983,6 +984,19 @@ function xhrPostJson(url, body) {
   });
 }
 
+// Every API route except login itself requires a session, so this is the
+// default way to call the backend: attaches the CSRF token (the session
+// cookie rides along via xhrPostJson's withCredentials) and treats a 403
+// as "session is gone" — handleAuthExpired() clears it and sends the user
+// back to the login screen. Resolves/rejects exactly like xhrPostJson.
+function apiPost(url, body) {
+  var payload = Object.assign({}, body || {}, { csrf: getCsrf() });
+  return xhrPostJson(url, payload).then(function (res) {
+    if (res.status === 403) handleAuthExpired();
+    return res;
+  });
+}
+
 // ─── manifest.json check throttling ──────────────────────────────────────
 //
 // Hitting manifest.json on every single boot to discover that nothing
@@ -1108,6 +1122,9 @@ function handleAuthExpired() {
   if (!isLoggedIn()) return;
   clearCsrf();
   setAuthDotState();
+  // Login is required for everything, so there's nowhere else to go.
+  showLoginEmailPanel();
+  showStatus('Your session expired, please log in', true);
 }
 
 function upsertStateFood(food) {
@@ -1514,9 +1531,13 @@ function setSoftkeys(left, center, right) {
   document.getElementById('sk-center').textContent = center;
   document.getElementById('sk-right').textContent = right;
 
+  // Search's left softkey is "Speak" on KaiOS, but the touch top bar's
+  // back arrow still means Back there (Speak has its own mic button —
+  // #btn-speak). See handleBack().
+  var backLabel = left === 'Speak' ? 'Back' : left;
   var backBtn = document.getElementById('topbar-back');
-  backBtn.classList.toggle('topbar-btn-empty', !left);
-  if (left) backBtn.setAttribute('aria-label', left);
+  backBtn.classList.toggle('topbar-btn-empty', !backLabel);
+  if (backLabel) backBtn.setAttribute('aria-label', backLabel);
 
   var acceptBtn = document.getElementById('topbar-accept');
   acceptBtn.classList.toggle('topbar-btn-empty', !center);
@@ -1565,8 +1586,9 @@ function updateSoftkeysForFocus() {
       setSoftkeys('Back', 'Select', '');
     } else {
       var label = state.tray.length ? ('Add (' + (state.tray.length + 1) + ')') : 'Add';
-      setSoftkeys('Back', label, 'Tray');
+      setSoftkeys('Speak', label, 'Tray');
     }
+    document.getElementById('btn-speak').hidden = state.searchMode === 'recipe-ingredient';
   } else if (panel.id === 'panel-servings') {
     if (state.servingsMode === 'diary') {
       setSoftkeys('Back', 'Save', 'Delete');
@@ -1584,6 +1606,8 @@ function updateSoftkeysForFocus() {
     setSoftkeys('Back', onGuessSubmit ? 'Add' : 'Next', '');
   } else if (panel.id === 'panel-scan') {
     setSoftkeys('Cancel', '', '');
+  } else if (panel.id === 'panel-speak') {
+    setSoftkeys('Cancel', speak.state === 'recording' ? 'Done' : '', '');
   } else if (panel.id === 'panel-scan-result') {
     // 'Select' only makes sense while focus is on a row/button (a match
     // result or "+ Create new food") — blank while typing into either text
@@ -1593,7 +1617,7 @@ function updateSoftkeysForFocus() {
   } else if (panel.id === 'panel-options') {
     setSoftkeys('Back', 'SELECT', '');
   } else if (panel.id === 'panel-login-email') {
-    setSoftkeys('Back', 'Next', '');
+    setSoftkeys('', 'Next', '');
   } else if (panel.id === 'panel-login-otp') {
     setSoftkeys('Back', 'Verify', '');
   } else if (panel.id === 'panel-my-foods') {
@@ -1886,15 +1910,27 @@ document.addEventListener('keydown', function (e) {
     case 'Backspace':
       if (!isTextInput(document.activeElement)) {
         var bp = activePanel();
-        if (bp && bp.id !== 'panel-diary') {
+        if (bp && bp.id !== 'panel-diary' && bp.id !== 'panel-login-email') {
           e.preventDefault();
-          handleSoftLeft();
+          handleBack();
         }
         // else: no preventDefault — OS handles back gesture to exit app
       }
       break;
   }
 });
+
+// Back (Backspace, the touch top bar's back arrow) — the same as the left
+// softkey everywhere except Search, whose left softkey is "Speak".
+function handleBack() {
+  var panel = activePanel();
+  if (panel && panel.id === 'panel-search' && state.searchMode !== 'recipe-ingredient') {
+    state.tray = [];
+    showDiaryPanel();
+    return;
+  }
+  handleSoftLeft();
+}
 
 function handleSoftLeft() {
   var panel = activePanel();
@@ -1903,9 +1939,10 @@ function handleSoftLeft() {
     if (state.searchMode === 'recipe-ingredient') {
       resumeRecipeBuilderPanel();
     } else {
-      state.tray = [];
-      showDiaryPanel();
+      showSpeakPanel();
     }
+  } else if (panel.id === 'panel-speak') {
+    cancelSpeak();
   } else if (panel.id === 'panel-servings') {
     if (state.servingsMode === 'recipe-ingredient') {
       resumeRecipeBuilderPanel();
@@ -1933,7 +1970,7 @@ function handleSoftLeft() {
   } else if (panel.id === 'panel-options') {
     showDiaryPanel();
   } else if (panel.id === 'panel-login-email') {
-    showOptionsPanel();
+    // Root screen while logged out — nothing to go back to.
   } else if (panel.id === 'panel-login-otp') {
     showLoginEmailPanel();
   } else if (panel.id === 'panel-my-foods') {
@@ -1976,6 +2013,10 @@ function handleSoftCenter() {
   if (isSheetOpen()) { interact(focused()); return; }
   var panel = activePanel();
   if (!panel) return;
+  if (panel.id === 'panel-speak') {
+    finishSpeakRecording();
+    return;
+  }
   if (panel.id === 'panel-search') {
     var food = getFocusedFood();
     if (!food) { showStatus('Select a food first', true); return; }
@@ -2000,9 +2041,9 @@ function handleSoftCenter() {
   }
 }
 
-// Shared by #sk-left's click AND #topbar-back — same isSheetOpen() special
-// case both need (Back should close an open sheet rather than act on
-// whatever panel is behind it).
+// #sk-left's click — Back should close an open sheet rather than act on
+// whatever panel is behind it. (#topbar-back does the same, but via
+// handleBack(), since Search's left softkey is Speak, not Back.)
 function handleTopLeftAction() {
   if (isSheetOpen()) { closeSheet(); } else { handleSoftLeft(); }
 }
@@ -2010,7 +2051,9 @@ function handleTopLeftAction() {
 document.getElementById('sk-left').addEventListener('click', handleTopLeftAction);
 document.getElementById('sk-right').addEventListener('click', handleSoftRight);
 document.getElementById('sk-center').addEventListener('click', handleSoftCenter);
-document.getElementById('topbar-back').addEventListener('click', handleTopLeftAction);
+document.getElementById('topbar-back').addEventListener('click', function () {
+  if (isSheetOpen()) { closeSheet(); } else { handleBack(); }
+});
 document.getElementById('topbar-accept').addEventListener('click', handleSoftCenter);
 document.getElementById('sheet-overlay').addEventListener('click', closeSheet);
 
@@ -2157,7 +2200,8 @@ function showSearchPanel() {
   showPanel('panel-search');
   document.getElementById('input-search').value = '';
   renderSearchResults('');
-  setSoftkeys('Back', 'Add', 'Tray');
+  setSoftkeys('Speak', 'Add', 'Tray');
+  document.getElementById('btn-speak').hidden = false;
   triggerWarmSearch();
 }
 
@@ -2171,6 +2215,7 @@ function showSearchPanelForRecipeIngredient() {
   document.getElementById('input-search').value = '';
   renderSearchResults('');
   setSoftkeys('Back', 'Select', '');
+  document.getElementById('btn-speak').hidden = true;
   triggerWarmSearch();
 }
 
@@ -2211,7 +2256,7 @@ function triggerRemoteSearch(rawQuery) {
   if (!q) return;
 
   searchInProgress = true;
-  xhrPostJson(SEARCH_URL, { query: q })
+  apiPost(SEARCH_URL, { query: q })
     .then(function (res) {
       var results = (res.status === 200 && Array.isArray(res.data)) ? res.data : [];
       renderRemoteSearchResults(q, results);
@@ -2241,7 +2286,7 @@ function triggerRemoteSearch(rawQuery) {
 function triggerWarmSearch() {
   if (searchInProgress) return;
   searchInProgress = true;
-  xhrPostJson(SEARCH_URL, { action: 'warm' })
+  apiPost(SEARCH_URL, { action: 'warm' })
     .catch(function () {
       // Network hiccup — non-fatal, the first real search just won't be pre-warmed.
     })
@@ -2417,7 +2462,7 @@ function renderUpcSearchResult(upc) {
     // synced locally yet (rare: mapping and catalog files synced at
     // different times). Either way, fall through to the remote lookup
     // rather than dead-end.
-    xhrPostJson(LOOKUP_UPC_URL, { upc: upc }).then(function (res) {
+    apiPost(LOOKUP_UPC_URL, { upc: upc }).then(function (res) {
       if (document.getElementById('input-search').value.trim() !== upc) return;
       if (res.status !== 200 || !res.data) return; // 404/error — the standard "+ Add new food" row already covers it
       var lookupFood = res.data;
@@ -2586,6 +2631,303 @@ function closeScanPanel() {
 document.getElementById('btn-scan-upc').addEventListener('click', showScanPanel);
 document.getElementById('btn-scan-cancel').addEventListener('click', closeScanPanel);
 
+// ─── Screen: Speak ────────────────────────────────────────────────────────────
+//
+// "I had a medium Dunkin coffee and a jelly donut" -> diary entries. Reached
+// from Search's left softkey (KaiOS) or the round mic button (#btn-speak,
+// >240px touch UI). The phone records, the backend (/voice/log, see
+// backend/lambda/calorie_api/voice.py) transcribes + structures it with
+// Gemini and matches each item to a food, and the results are added here
+// straight to the diary — fix anything off in the diary afterwards.
+//
+// Recording is raw PCM via Web Audio, encoded here as 16 kHz mono 16-bit
+// WAV, rather than MediaRecorder: that gives ogg/opus on Gecko (KaiOS) but
+// webm on Chrome, and the model doesn't reliably accept webm. WAV is the
+// same everywhere, ~32 KB/s, and the same audio callback drives the level
+// meter. Uploaded as base64 inside the usual JSON POST, which keeps it a
+// CORS-simple request like every other call.
+
+// Long enough to run through a whole day's meals. 90 s of 16 kHz WAV is
+// ~3.8 MB of base64 — the server takes up to MAX_AUDIO_BASE64_CHARS.
+var SPEAK_MAX_SECONDS = 90;
+// The status line counts down over the last this-many seconds.
+var SPEAK_COUNTDOWN_SECONDS = 10;
+var SPEAK_LISTENING_TEXT = 'Listening… say what you ate, then press Done';
+var SPEAK_MIN_SECONDS = 0.5;
+var SPEAK_SAMPLE_RATE = 16000;
+// Loudest buffer's RMS below this = the mic gave us silence (wrong input
+// device, muted mic). Speech peaks around 0.05-0.3; mic hiss ~0.001. Same
+// cutoff as SILENCE_RMS in backend/lambda/calorie_api/voice.py.
+var SPEAK_SILENCE_RMS = 0.005;
+
+// state: 'idle' | 'waiting' (for mic permission) | 'recording' | 'processing'
+// `session` increments on every open/cancel so a late permission grant or
+// server response for an abandoned attempt is ignored.
+var speak = {
+  state: 'idle', session: 0, stream: null, ctx: null, source: null, proc: null,
+  chunks: [], inputRate: 0, sampleCount: 0, level: 0, peakRms: 0, timer: null
+};
+
+function setSpeakState(nextState, statusText) {
+  speak.state = nextState;
+  document.getElementById('panel-speak').setAttribute('data-state', nextState);
+  document.getElementById('speak-status').textContent = statusText || '';
+  document.getElementById('speak-spinner').hidden = nextState !== 'processing';
+  if (nextState !== 'recording') setSpeakLevel(0);
+  updateSoftkeysForFocus();
+}
+
+// 0..1 — fills the mic's capsule from the bottom up.
+function setSpeakLevel(level) {
+  var fill = document.getElementById('speak-mic-level');
+  // capsule spans y = 3..15 in the SVG's 24-unit viewBox
+  var height = 12 * Math.max(0, Math.min(1, level));
+  fill.setAttribute('y', String(15 - height));
+  fill.setAttribute('height', String(height));
+}
+
+function showSpeakPanel() {
+  speak.session++;
+  var session = speak.session;
+  showPanel('panel-speak');
+  setSpeakState('waiting', 'Waiting for microphone…');
+
+  var md = navigator.mediaDevices;
+  if (!md || !md.getUserMedia || !(window.AudioContext || window.webkitAudioContext)) {
+    endSpeakWithError('Voice input is not available on this device');
+    return;
+  }
+  md.getUserMedia({ audio: true }).then(function (stream) {
+    if (session !== speak.session || speak.state !== 'waiting') {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      return;
+    }
+    startSpeakRecording(stream);
+  }).catch(function () {
+    if (session !== speak.session) return;
+    endSpeakWithError('Microphone permission was denied');
+  });
+}
+
+function startSpeakRecording(stream) {
+  var Ctx = window.AudioContext || window.webkitAudioContext;
+  var ctx = new Ctx();
+  speak.stream = stream;
+  speak.ctx = ctx;
+  speak.chunks = [];
+  speak.sampleCount = 0;
+  speak.level = 0;
+  speak.peakRms = 0;
+  speak.inputRate = ctx.sampleRate;
+  speak.source = ctx.createMediaStreamSource(stream);
+  speak.proc = ctx.createScriptProcessor(2048, 1, 1);
+  speak.proc.onaudioprocess = function (e) {
+    if (speak.state !== 'recording') return;
+    var data = e.inputBuffer.getChannelData(0);
+    speak.chunks.push(new Float32Array(data));
+    speak.sampleCount += data.length;
+    var sum = 0;
+    for (var i = 0; i < data.length; i++) sum += data[i] * data[i];
+    var rms = Math.sqrt(sum / data.length);
+    if (rms > speak.peakRms) speak.peakRms = rms;
+    // Speech RMS rarely tops ~0.25; scale so normal talking fills most of
+    // the mic, and ease toward the new value so the meter doesn't flicker.
+    speak.level = speak.level * 0.6 + Math.min(1, rms * 4) * 0.4;
+    setSpeakLevel(speak.level);
+  };
+  speak.source.connect(speak.proc);
+  // ScriptProcessor only runs while connected to a destination; its
+  // output buffer is left silent, so nothing is played back.
+  speak.proc.connect(ctx.destination);
+  if (ctx.resume) ctx.resume();
+  setSpeakState('recording', SPEAK_LISTENING_TEXT);
+  var startedAt = Date.now();
+  // Ticks once a second: stops at SPEAK_MAX_SECONDS, and counts down the
+  // last few so being cut off isn't a surprise.
+  speak.timer = setInterval(function () {
+    var left = SPEAK_MAX_SECONDS - Math.floor((Date.now() - startedAt) / 1000);
+    if (left <= 0) { finishSpeakRecording(); return; }
+    if (left <= SPEAK_COUNTDOWN_SECONDS) {
+      document.getElementById('speak-status').textContent = 'Stopping in ' + left + 's… press Done when finished';
+    }
+  }, 1000);
+}
+
+function stopSpeakAudio() {
+  clearInterval(speak.timer);
+  speak.timer = null;
+  if (speak.proc) { speak.proc.onaudioprocess = null; try { speak.proc.disconnect(); } catch (e) { /* ignore */ } }
+  if (speak.source) { try { speak.source.disconnect(); } catch (e) { /* ignore */ } }
+  if (speak.stream) speak.stream.getTracks().forEach(function (t) { t.stop(); });
+  if (speak.ctx && speak.ctx.close) speak.ctx.close().catch(function () {});
+  speak.proc = speak.source = speak.stream = speak.ctx = null;
+}
+
+function cancelSpeak() {
+  speak.session++;
+  stopSpeakAudio();
+  speak.chunks = [];
+  setSpeakState('idle');
+  returnToSearchPanel();
+}
+
+function endSpeakWithError(message) {
+  speak.session++;
+  stopSpeakAudio();
+  speak.chunks = [];
+  setSpeakState('idle');
+  returnToSearchPanel();
+  showStatus(message, true);
+}
+
+function finishSpeakRecording() {
+  if (speak.state !== 'recording') return;
+  var chunks = speak.chunks;
+  var inputRate = speak.inputRate;
+  var seconds = speak.sampleCount / inputRate;
+  var peakRms = speak.peakRms;
+  stopSpeakAudio();
+  speak.chunks = [];
+  if (seconds < SPEAK_MIN_SECONDS) {
+    endSpeakWithError("Didn't hear anything, please try again");
+    return;
+  }
+  if (peakRms < SPEAK_SILENCE_RMS) {
+    endSpeakWithError("Didn't hear anything, check your microphone");
+    return;
+  }
+  setSpeakState('processing', 'Working out what you ate…');
+  var wavBase64 = encodeWavBase64(downsampleTo(chunks, inputRate, SPEAK_SAMPLE_RATE), SPEAK_SAMPLE_RATE);
+  var session = speak.session;
+  // Push any just-created custom foods/recipes up first so the server can
+  // match against them (syncFoods is a no-op when there's nothing to do).
+  syncFoods(function () {
+    if (session !== speak.session) return;
+    apiPost(VOICE_LOG_URL, { audio: wavBase64, mimeType: 'audio/wav' })
+      .then(function (res) { handleSpeakResponse(session, res); })
+      .catch(function () {
+        if (session !== speak.session) return;
+        endSpeakWithError('Network error, please try again');
+      });
+  });
+}
+
+// Averages each output sample's window of input samples — a cheap
+// low-pass that's plenty for speech going to a recognizer.
+function downsampleTo(chunks, inputRate, outputRate) {
+  var total = 0;
+  chunks.forEach(function (c) { total += c.length; });
+  var input = new Float32Array(total);
+  var offset = 0;
+  chunks.forEach(function (c) { input.set(c, offset); offset += c.length; });
+  if (inputRate === outputRate) return input;
+  var ratio = inputRate / outputRate;
+  var outLength = Math.floor(total / ratio);
+  var out = new Float32Array(outLength);
+  for (var i = 0; i < outLength; i++) {
+    var start = Math.floor(i * ratio);
+    var end = Math.min(total, Math.floor((i + 1) * ratio));
+    var sum = 0;
+    for (var j = start; j < end; j++) sum += input[j];
+    out[i] = end > start ? sum / (end - start) : 0;
+  }
+  return out;
+}
+
+function encodeWavBase64(samples, sampleRate) {
+  var buffer = new ArrayBuffer(44 + samples.length * 2);
+  var view = new DataView(buffer);
+  function writeString(pos, str) {
+    for (var i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
+  }
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);         // fmt chunk size
+  view.setUint16(20, 1, true);          // PCM
+  view.setUint16(22, 1, true);          // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true);          // block align
+  view.setUint16(34, 16, true);         // bits per sample
+  writeString(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  for (var i = 0; i < samples.length; i++) {
+    var v = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7FFF, true);
+  }
+  // btoa needs a binary string; build it in slices so a long clip doesn't
+  // blow the argument limit of String.fromCharCode.apply.
+  var bytes = new Uint8Array(buffer);
+  var binary = '';
+  for (var k = 0; k < bytes.length; k += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(k, k + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function handleSpeakResponse(session, res) {
+  if (session !== speak.session) return;
+  if (res.status === 403) { speak.session++; stopSpeakAudio(); setSpeakState('idle'); return; } // apiPost already sent us to login
+  var message = res.data && res.data.message;
+  if (res.status === 402) { endSpeakWithError(message || 'Speak is part of the paid plan'); return; }
+  if (res.status === 429) { endSpeakWithError(message || 'Daily Speak limit reached'); return; }
+  if (res.status !== 200 || !res.data || !Array.isArray(res.data.items)) {
+    endSpeakWithError(message || "Couldn't process that recording, please try again");
+    return;
+  }
+  var items = res.data.items;
+  if (!items.length) {
+    var heard = (res.data.transcript || '').trim();
+    if (res.data.silent) endSpeakWithError("Didn't hear anything, check your microphone");
+    else if (heard) endSpeakWithError('Heard "' + (heard.length > 60 ? heard.slice(0, 57) + '…' : heard) + '" but no foods');
+    else endSpeakWithError("Didn't catch any foods, please try again");
+    return;
+  }
+  speak.session++;
+  setSpeakState('idle');
+  commitSpeakItems(items, 0, { added: 0, estimated: 0 });
+}
+
+// Sequential, like commitDiaryBatch. Straight to the diary, no meal
+// prompt (mealId null = "Other"), even when Require Meal Selection is on.
+function commitSpeakItems(items, index, counts) {
+  if (index >= items.length) {
+    showDiaryPanel();
+    var text = 'Added ' + counts.added + (counts.added === 1 ? ' item' : ' items');
+    if (counts.estimated) text += ' (' + counts.estimated + ' estimated)';
+    showStatus(text, false);
+    syncAfterDiaryMutation();
+    return;
+  }
+  var item = items[index] || {};
+  var next = function () {
+    counts.added++;
+    commitSpeakItems(items, index + 1, counts);
+  };
+  var food = null;
+  if (item.kind === 'food' && item.foodId) {
+    food = state.foodsById[item.foodId];
+    if (food && food.deleted === true) food = null;
+  } else if (item.kind === 'branded' && item.food && item.food.servings && item.food.servings.length) {
+    // Same transient pseudo-food as addUpcLookupHitToDiary — never stored.
+    food = { id: null, name: item.food.name, servings: item.food.servings, upc: item.food.upc };
+  }
+  if (food) {
+    addFoodToDiaryWithServing(food, item.servingName, item.quantity, next, null);
+    return;
+  }
+  // A guess — or a matched food this device doesn't have (yet) — goes in
+  // as a guesstimate with the server's calorie number.
+  counts.estimated++;
+  var name = item.kind === 'guess' ? (item.name || item.spoken) : (item.name || item.spoken || 'Unknown food');
+  dbAddDiaryEntry(buildGuesstimateEntry(name, Number(item.calories) || 0, null), next);
+}
+
+document.getElementById('btn-speak').addEventListener('click', showSpeakPanel);
+document.getElementById('btn-speak-mic').addEventListener('click', finishSpeakRecording);
+
 // Requirement: an already-known local mapping whose food has actually
 // synced locally (state.foodsById resolves it) keeps the exact one-tap
 // behavior scanning already had — commitUpcMappedFoodToDiary, no panel, no
@@ -2652,7 +2994,7 @@ function resolveRemoteUpcLookup(candidates, i) {
     }
     return;
   }
-  xhrPostJson(LOOKUP_UPC_URL, { upc: candidates[i] }).then(function (res) {
+  apiPost(LOOKUP_UPC_URL, { upc: candidates[i] }).then(function (res) {
     // Guards against a stale response landing after the panel's been left
     // (e.g. user hit Back while the request was in flight) — same
     // "re-check before touching the DOM" pattern renderUpcSearchResult uses.
@@ -2921,7 +3263,7 @@ function addUpcLookupHitToDiary(upc, lookupFood) {
 function selectRemoteResultForRecipeIngredient(upc) {
   resolveLocalUpcMapping(upc, function (hit) {
     if (hit) { showRecipeIngredientQtyPanel(hit.food); return; }
-    xhrPostJson(LOOKUP_UPC_URL, { upc: upc })
+    apiPost(LOOKUP_UPC_URL, { upc: upc })
       .then(function (res) {
         var lookupHit = res.status === 200 && res.data && res.data.servings && res.data.servings.length;
         if (!lookupHit) { showStatus('Could not load that item, please try again', true); return; }
@@ -3632,11 +3974,8 @@ function submitNewFood() {
     state.allFoods.push(food);
     state.foodsById[food.id] = food;
 
-    // My Foods must show every locally-created food regardless of login
-    // state. Submission itself is anonymous-friendly too — admin review is
-    // the actual spam gate on the moderation queue, not login (see
-    // backend/README.md) — logging in just attaches it to an account for
-    // multi-device sync.
+    // Admin review is the gate on the shared catalog; the submission is
+    // also attached to the account for multi-device sync.
     dbPutMySubmission({ id: id, createdAt: nowSec(), submittedAt: null, submitStatus: 'local' }, function () {
       gateOrAddToDiary(food, null, null, function () {
         submitNewFoodToApi(id, name, food.servings, upc);
@@ -3649,10 +3988,7 @@ function submitNewFood() {
 
 // Submitting is best-effort/non-blocking relative to the local add above —
 // a failure here is just logged, never surfaced to the user, since the food
-// is already usable locally regardless. Anonymous-friendly: /submit doesn't
-// require login (admin review is the actual spam gate on the moderation
-// queue), so this runs unconditionally — getCsrf() is simply empty/absent
-// when logged out, and the backend treats that as an anonymous submission.
+// is already usable locally regardless.
 //
 // Only a genuine 200 from /submit flips this food's My Foods status from
 // "Local" to "Approval Pending" — a timeout, 401/403, or any other failure
@@ -3678,25 +4014,20 @@ function postSubmitJson(id, name, servings, upc) {
   var body = {
     id: id,
     name: name,
-    servings: servings,
-    csrf: getCsrf()
+    servings: servings
   };
   // Backend creates a pending UPC mapping (to this food's id + its first
   // serving) as a side effect when present — see backend/README.md's "UPC
   // mappings" note. Never stored on the food record itself.
   if (upc) body.upc = upc;
-  return xhrPostJson(SUBMIT_URL, body);
+  return apiPost(SUBMIT_URL, body);
 }
 
 // Best-effort/non-blocking, same philosophy as submitNewFoodToApi above —
 // the diary add this accompanies (commitMatchedFoodToDiaryAndProposeMapping)
 // has already succeeded locally regardless of whether this call ever lands.
-// xhrPostJson already sends cookies, so a logged-in session, if any, is
-// attached automatically; getCsrf() is simply absent when logged out, which
-// the backend's @optionally_authenticate_user treats as anonymous.
 function submitUpcMappingProposal(upc, foodId, foodName, servingName, servingQuantity) {
-  xhrPostJson(SUBMIT_UPC_MAPPING_URL, {
-    csrf: getCsrf(),
+  apiPost(SUBMIT_UPC_MAPPING_URL, {
     upc: upc,
     foodId: foodId,
     foodName: foodName,
@@ -3741,6 +4072,28 @@ wireAdvanceOnEnter(document.getElementById('input-guesstimate-name'), guesstimat
 wireAdvanceOnEnter(document.getElementById('input-guesstimate-calories'), guesstimateCenterAction);
 document.getElementById('btn-guesstimate-submit').addEventListener('click', submitGuesstimate);
 
+// Shared by the Guesstimate form and Speak (an item the server couldn't
+// match to any food comes back as a name + calorie estimate).
+function buildGuesstimateEntry(name, calories, mealId) {
+  return {
+    date: state.currentDate,
+    foodId: null,
+    foodName: name,
+    servingName: 'guess',
+    quantity: 1,
+    calories: round2(calories),
+    fat: 0,
+    carbohydrates: 0,
+    protein: 0,
+    type: 'guesstimate',
+    guid: generateGuid(),
+    updated: nowSec(),
+    createdAt: nowSec(),
+    mealId: mealId || null,
+    deleted: false
+  };
+}
+
 function submitGuesstimate() {
   var name = document.getElementById('input-guesstimate-name').value.trim();
   var calories = parseFloat(document.getElementById('input-guesstimate-calories').value);
@@ -3760,23 +4113,7 @@ function submitGuesstimate() {
     mealId = mealSelect.value || null;
   }
 
-  var entry = {
-    date: state.currentDate,
-    foodId: null,
-    foodName: name,
-    servingName: 'guess',
-    quantity: 1,
-    calories: round2(calories),
-    fat: 0,
-    carbohydrates: 0,
-    protein: 0,
-    type: 'guesstimate',
-    guid: generateGuid(),
-    updated: nowSec(),
-    createdAt: nowSec(),
-    mealId: mealId,
-    deleted: false
-  };
+  var entry = buildGuesstimateEntry(name, calories, mealId);
 
   dbAddDiaryEntry(entry, function () {
     showDiaryPanel();
@@ -4188,7 +4525,7 @@ function buildRecipeSharePayload(recipe) {
 function shareRecipe(recipeId) {
   var recipe = state.foodsById[recipeId];
   if (!recipe) return;
-  xhrPostJson(SHARE_RECIPE_URL, buildRecipeSharePayload(recipe))
+  apiPost(SHARE_RECIPE_URL, buildRecipeSharePayload(recipe))
     .then(function (res) {
       if (res.status !== 200 || !res.data || !res.data.id) {
         showStatus('Could not prepare this recipe for sharing, please try again', true);
@@ -4384,9 +4721,7 @@ wireAdvanceOnEnter(document.getElementById('input-meal-name'), saveMealEdit);
 // ─── Screen: Options ──────────────────────────────────────────────────────────
 
 function refreshOptionsAccountRow() {
-  document.getElementById('opt-login-label').textContent = isLoggedIn()
-    ? 'Account (Logged In)'
-    : 'Log In to sync across devices';
+  document.getElementById('opt-login-label').textContent = 'Account';
   dbGetAllMySubmissions(function (subs) {
     if (!subs.length) { document.getElementById('opt-my-foods-count').textContent = ''; return; }
     var remaining = subs.length;
@@ -4729,7 +5064,7 @@ function deleteMyFood(foodId) {
 // Only ever resends name/servings — a food's original UPC (if any) was
 // never persisted locally as part of the food record itself (see
 // backend/README.md's UPC mappings note), so a re-submit can't re-attach a
-// mapping either. Anonymous-friendly, same as the original submission.
+// mapping either.
 function resubmitFood(foodId) {
   dbGetFood(foodId, function (food) {
     if (!food) { showStatus('Food data unavailable', true); return; }
@@ -4768,7 +5103,7 @@ var _pendingLoginEmail = null;
 function showLoginEmailPanel() {
   document.getElementById('input-login-email').value = '';
   showPanel('panel-login-email');
-  setSoftkeys('Back', 'Next', '');
+  setSoftkeys('', 'Next', '');
 }
 
 function resetLoginEmailForm() {
@@ -4835,8 +5170,9 @@ function submitLoginOtp() {
       if (csrf) setCsrf(csrf);
       markEverLoggedIn();
       setAuthDotState();
-      showOptionsPanel();
       showStatus('Logged in', false);
+      showLandingPanel();
+      accountRefreshIfNeeded();
       runFullSync();
     } else {
       var message = (res.data && res.data.message) || 'Incorrect code';
@@ -4888,7 +5224,7 @@ function openAccountSheet() {
 function logOut() {
   clearCsrf();
   setAuthDotState();
-  refreshOptionsAccountRow();
+  showLoginEmailPanel();
   showStatus('Logged out', false);
 }
 
@@ -4979,7 +5315,7 @@ function importSharedRecipe(snapshot, shareId, isHandoff) {
 // beyond the id itself) — mirrors kaios-shared-list's acceptShare()'s own
 // re-fetch-in-real-context principle.
 function importSharedRecipeFromUrl(shareId, isHandoff) {
-  xhrPostJson(GET_SHARED_RECIPE_URL, { id: shareId })
+  apiPost(GET_SHARED_RECIPE_URL, { id: shareId })
     .then(function (res) {
       if (res.status !== 200 || !res.data) {
         if (isHandoff) showShareHandoffBanner('This shared recipe is no longer available', null);
@@ -4992,6 +5328,19 @@ function importSharedRecipeFromUrl(shareId, isHandoff) {
       if (isHandoff) showShareHandoffBanner('Could not load this shared recipe, please try again', null);
       else { showDiaryPanel(); showStatus('Could not load this shared recipe, please try again', true); }
     });
+}
+
+// Where the app lands once there's a session: the shared recipe from the
+// URL if one was opened (only once — a later re-login doesn't re-import
+// it), otherwise the Diary.
+var _pendingShareImport = !!shareIdFromUrl;
+function showLandingPanel() {
+  if (_pendingShareImport) {
+    _pendingShareImport = false;
+    importSharedRecipeFromUrl(shareIdFromUrl, shareHandoff);
+  } else {
+    showDiaryPanel();
+  }
 }
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
@@ -5042,12 +5391,16 @@ if (isKaiosHandoffBrowser) {
               servingRecords.forEach(function (r) {
                 state.lastServings[r.id] = { servingName: r.servingName, quantity: r.quantity };
               });
-              if (shareIdFromUrl) importSharedRecipeFromUrl(shareIdFromUrl, shareHandoff);
-              else showDiaryPanel();
-              if (isLoggedIn()) {
-                accountRefreshIfNeeded();
-                runFullSync();
+              // The food catalog is public and already loaded above, but
+              // everything else needs an account — logged out, the login
+              // screen is the only way in (showLandingPanel runs after).
+              if (!isLoggedIn()) {
+                showLoginEmailPanel();
+                return;
               }
+              showLandingPanel();
+              accountRefreshIfNeeded();
+              runFullSync();
             });
           });
         });

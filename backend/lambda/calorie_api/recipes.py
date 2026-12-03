@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from .utils import (
     format_response,
-    parse_body,
+    authenticate_user,
     parse_servings,
     parse_decimal,
     create_id,
@@ -17,7 +17,7 @@ from .utils import (
 # Generous — shared via SMS/email, may sit unopened for a while before the
 # recipient gets to it.
 SHARE_TTL_SECONDS = 180 * 24 * 60 * 60
-# Sanity cap on an anonymous, unauthenticated write — same spirit as
+# Sanity cap on a single write — same spirit as
 # sync.py's MAX_SYNC_ITEMS, cheap insurance against abuse rather than a
 # real expected limit.
 MAX_SHARE_INGREDIENTS = 200
@@ -39,8 +39,7 @@ def _floats_to_decimal(value):
     return value
 
 
-# Public, no auth — recipes are local-first and work fully anonymously
-# already (same as any other locally-created food), so sharing only ever
+# Login required (as is every route but login itself). Sharing only ever
 # needs data already in the sharer's own client state. Stores a frozen,
 # fully self-contained snapshot — never a live reference into the owner's
 # own user_recipe#{user_id} partition, which isn't independently
@@ -49,8 +48,8 @@ def _floats_to_decimal(value):
 # importing on another device never depends on that device having any
 # particular food/catalog state, including custom foods that only exist
 # on the sharer's own device.
-def share_recipe_route(event):
-    body = parse_body(event.get("body"))
+@authenticate_user
+def share_recipe_route(event, user_id, body):
     name = (body.get("name") or "").strip()
     servings = parse_servings(body.get("servings"))
     ingredients = body.get("ingredients")
@@ -83,8 +82,8 @@ def share_recipe_route(event):
     return format_response(event=event, http_code=200, body={"id": share_id})
 
 
-def get_shared_recipe_route(event):
-    body = parse_body(event.get("body"))
+@authenticate_user
+def get_shared_recipe_route(event, user_id, body):
     share_id = (body.get("id") or "").strip()
     if not share_id:
         return format_response(event=event, http_code=400, body="A valid id is required")

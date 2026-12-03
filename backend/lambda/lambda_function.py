@@ -6,6 +6,7 @@ from calorie_api.utils import (
     format_response,
     has_invalid_domain,
     get_request_metadata,
+    set_user_tier_by_email,
     otp_route,
     login_route,
     logged_in_check_route,
@@ -31,9 +32,15 @@ from calorie_api.sync import sync_foods_route, sync_diary_route, sync_preference
 from calorie_api.upc import lookup_upc_route
 from calorie_api.search import search_route
 from calorie_api.recipes import share_recipe_route, get_shared_recipe_route
+from calorie_api.voice import voice_log_route
 
 
 def lambda_handler(event, context):
+    # Direct `aws lambda invoke` admin hook (backend/scripts/set-tier.sh) —
+    # API Gateway events never carry a top-level "kind", so this can't be
+    # reached over HTTP.
+    if event.get("kind") == "setTier":
+        return set_user_tier_by_email(event.get("email", ""), event.get("tier", ""))
     try:
         log(get_request_metadata(event), event.get("headers"))
         result = route(event)
@@ -74,9 +81,8 @@ def route(event):
         return export_upc_mappings_route(event)
 
     # End-user accounts (email OTP + cookie session) — a separate identity
-    # system from the admin block above; entirely optional everywhere,
-    # including /submit below — logging in just attaches a submission (and
-    # gets you multi-device sync) rather than gating it.
+    # system from the admin block above. Every route below except
+    # /account/otp, /account/login and /test requires a logged-in user.
     if path_equals(event=event, method="POST", path="/account/otp"):
         return account_otp_route(event)
     if path_equals(event=event, method="POST", path="/account/login"):
@@ -112,4 +118,6 @@ def route(event):
         return share_recipe_route(event)
     if path_equals(event=event, method="POST", path="/recipes/shared"):
         return get_shared_recipe_route(event)
+    if path_equals(event=event, method="POST", path="/voice/log"):
+        return voice_log_route(event)
     return format_response(event=event, http_code=403, body={"message": "Forbidden"})

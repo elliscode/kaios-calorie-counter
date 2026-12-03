@@ -1,6 +1,6 @@
 # frontend-v3 — KaiOS Calorie Counter
 
-KaiOS-only frontend for the calorie counter. Single-file SPA, plain JavaScript, no build step, no framework — same approach as `kaios-shared-list/frontend-v3`. Two independent data sources: a static food catalog served from `calories.elliscode.com` (no auth, always available offline-first), and a Lambda API at `api.calories.elliscode.com` (`../backend/`) for optional accounts, multi-device sync, and custom-food submission.
+KaiOS-only frontend for the calorie counter. Single-file SPA, plain JavaScript, no build step, no framework — same approach as `kaios-shared-list/frontend-v3`. Two independent data sources: a static food catalog served from `calories.elliscode.com` (no auth, always available offline-first), and a Lambda API at `api.calories.elliscode.com` (`../backend/`) for accounts (required — the app opens on the login screen until you log in), multi-device sync, search, and custom-food submission.
 
 ## Structure
 
@@ -26,15 +26,16 @@ frontend-v3/
 | Panel | Description |
 |-------|-------------|
 | Diary | Date picker + logged foods for that day + daily totals |
-| Search | Find catalog/custom foods/recipes; queue several via the Tray, or add one directly. "+ Add new food" / "+ Add new recipe" / "+ Add guesstimate" always sit at the bottom |
+| Search | Find catalog/custom foods/recipes; queue several via the Tray, or add one directly. "+ Add new food" / "+ Add new recipe" / "+ Add guesstimate" always sit at the bottom. Left softkey (KaiOS) or the round 🎤 button bottom-left (touch) opens Speak |
+| Speak | Say what you ate ("a medium Dunkin coffee with cream and sugar and a jelly donut"). Grey mic until the microphone is live, then red with a level fill; Done uploads a 16 kHz WAV to `/voice/log`, which returns matched foods + servings (or calorie guesstimates) that are added straight to the diary. Stops itself after 90 s, counting down the last 10 |
 | Servings | Adjust quantity/unit for a diary entry, view the full nutrient breakdown, delete. Doubles as the "how much of this ingredient" picker when building a recipe |
-| New Food | Submit a custom food (name, servings, optional extra servings, optional UPC) — works fully anonymously; login just attaches the submission to an account |
+| New Food | Submit a custom food (name, servings, optional extra servings, optional UPC) — attached to your account and synced |
 | Recipe Builder | Name a recipe, add ingredients (each at its own quantity via Search → Servings), set a servings count; bakes nutrition-per-serving once at save |
 | Guesstimate | Two fields only — name + a calorie guess — for a fast, one-off diary entry that never becomes a searchable food |
 | Options | App version, login status, Show Caffeine toggle, My Foods, My Recipes, Clear Local DB |
 | My Foods | Foods you've submitted, with computed status (Local / Approval Pending / Approved / Rejected); delete or re-submit |
 | My Recipes | Recipes you've created; delete |
-| Log In (email / code) | Email + one-time code — entirely optional, everywhere including submitting a new food |
+| Log In (email / code) | Email + one-time code — required; it's the first screen until you log in, and an expired session returns here |
 
 Navigation is purely panel-based — no page loads, same pattern as the shared-list reference app.
 
@@ -44,9 +45,9 @@ Navigation is purely panel-based — no page loads, same pattern as the shared-l
 |-----|--------|
 | `↑` / `↓` | Move focus between items |
 | `Enter` / Center softkey | Activate focused item |
-| Left softkey | Back / cancel on every screen except Diary (its root panel has none — `Backspace` there exits the app instead) |
+| Left softkey | Back / cancel on every screen except Diary (none) and Search (Speak) |
 | Right softkey | Context-dependent (Options, Tray, Delete — see table below) |
-| `Backspace` | Same as left softkey, except on the root Diary panel where it lets KaiOS exit the app |
+| `Backspace` | Back — same as the left softkey, except on Search (where it goes back rather than opening Speak) and on the root Diary / logged-out Log In screens, where it lets KaiOS exit the app |
 
 Softkey labels are context-sensitive, not fixed per screen — Search and Servings both flip into a different mode (and different softkey labels) while picking an ingredient for a recipe.
 
@@ -55,7 +56,8 @@ Softkey labels are context-sensitive, not fixed per screen — Search and Servin
 | Screen | Left | Center | Right |
 |--------|------|--------|-------|
 | Diary | — | Add / Edit | Options |
-| Search (normal) | Back | Add (N) | Tray |
+| Search (normal) | Speak | Add (N) | Tray |
+| Speak | Cancel | Done (while recording) | — |
 | Search (picking a recipe ingredient) | Back | Select | — |
 | Servings (editing a diary entry) | Back | Save | Delete |
 | Servings (picking an ingredient's quantity) | Back | Add | — |
@@ -63,7 +65,7 @@ Softkey labels are context-sensitive, not fixed per screen — Search and Servin
 | Recipe Builder | Back | Next / Save Recipe | — |
 | Guesstimate | Back | Next / Add | — |
 | Options / My Foods / My Recipes | Back | SELECT | — |
-| Log In — email | Back | Next | — |
+| Log In — email | — | Next | — |
 | Log In — code | Back | Verify | — |
 
 ## Data
@@ -72,9 +74,9 @@ Softkey labels are context-sensitive, not fixed per screen — Search and Servin
 
 On launch the app fetches `https://calories.elliscode.com/manifest.json`, diffs its file list against an IndexedDB `syncedFiles` store, and downloads only files it hasn't already merged into the `foods` store — throttled to roughly once a week (or immediately after a local DB clear) rather than every launch. If the fetch fails (offline), the app proceeds with whatever's already cached — it never blocks on the network. Search filters an in-memory copy of `foods` (loaded once per session) rather than querying IndexedDB per keystroke.
 
-### Account sync (optional, login required)
+### Account sync
 
-Logging in (Options → the login row) is email + a one-time code, no password. Once logged in, `foods`, `diary` (one calendar date at a time), and `preferences` (the Show Caffeine setting, last-used servings, usage counts) each sync against the account independently — last-write-wins per item, by an `updated` timestamp, mirroring `kaios-shared-list`'s own reconciliation model. Deletions become tombstones once a device has ever logged in, so a delete on one device correctly propagates to others; a device that's never logged in just does real local deletes, since there's nothing to reconcile. See `../backend/README.md` for the actual `/sync/*` routes.
+Logging in is required (the app opens on the Log In screen until you do) and is email + a one-time code, no password. Once logged in, `foods`, `diary` (one calendar date at a time), and `preferences` (the Show Caffeine setting, last-used servings, usage counts) each sync against the account independently — last-write-wins per item, by an `updated` timestamp, mirroring `kaios-shared-list`'s own reconciliation model. Deletions become tombstones once a device has ever logged in, so a delete on one device correctly propagates to others; a device that's never logged in just does real local deletes, since there's nothing to reconcile. See `../backend/README.md` for the actual `/sync/*` routes.
 
 ### IndexedDB stores
 

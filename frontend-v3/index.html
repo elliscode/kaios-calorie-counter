@@ -11,14 +11,15 @@
   <meta property="og:description" content="Track your daily intake across devices">
   <meta property="og:image" content="https://calories.elliscode.com/img/banner-og.png">
 
-  <link rel="stylesheet" href="css/root.css?v=3.0.48">
-  <link rel="stylesheet" href="css/header.css?v=3.0.48">
-  <link rel="stylesheet" href="css/softkey.css?v=3.0.48">
-  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.48">
-  <link rel="stylesheet" href="css/input.css?v=3.0.48">
-  <link rel="stylesheet" href="css/list.css?v=3.0.48">
-  <link rel="stylesheet" href="css/sheet.css?v=3.0.48">
-  <link rel="stylesheet" href="css/loader.css?v=3.0.48">
+  <link rel="stylesheet" href="css/root.css?v=3.0.50">
+  <link rel="stylesheet" href="css/header.css?v=3.0.50">
+  <link rel="stylesheet" href="css/softkey.css?v=3.0.50">
+  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.50">
+  <link rel="stylesheet" href="css/input.css?v=3.0.50">
+  <link rel="stylesheet" href="css/list.css?v=3.0.50">
+  <link rel="stylesheet" href="css/sheet.css?v=3.0.50">
+  <link rel="stylesheet" href="css/loader.css?v=3.0.50">
+  <link rel="stylesheet" href="css/speak.css?v=3.0.50">
 </head>
 <body>
   <div id="root">
@@ -122,6 +123,36 @@
           <button id="btn-scan-upc" class="header-action-btn" type="button" nav-selectable="true" aria-label="Scan barcode">📷</button>
         </div>
         <ul id="search-ul" class="item-list"></ul>
+        <!-- >240px touch UI only (css/speak.css) — KaiOS uses the left
+             softkey ("Speak") instead. Not nav-selectable, so the D-pad
+             never lands on it. Hidden while picking a recipe ingredient. -->
+        <button id="btn-speak" type="button" aria-label="Speak">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"></rect><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"></path></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Panel: Speak — say what you ate; see the "Screen: Speak" section
+         of app.js. data-state (waiting | recording | processing) drives
+         the mic's colour in css/speak.css: grey until the microphone is
+         live, then red with a level fill rising inside the capsule. -->
+    <div id="panel-speak" class="panel" active="false" data-state="idle">
+      <div class="header">
+        <h1>Speak</h1>
+        <span class="auth-status-text"></span>
+        <span class="auth-dot" aria-hidden="true"></span>
+      </div>
+      <div class="panel-content speak-content">
+        <button id="btn-speak-mic" type="button" nav-selectable="true" aria-label="Done">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <defs><clipPath id="speak-mic-clip"><rect x="9" y="3" width="6" height="12" rx="3"></rect></clipPath></defs>
+            <rect id="speak-mic-level" class="speak-mic-level" x="9" y="15" width="6" height="0" clip-path="url(#speak-mic-clip)"></rect>
+            <rect class="speak-mic-outline" x="9" y="3" width="6" height="12" rx="3"></rect>
+            <path class="speak-mic-outline" d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"></path>
+          </svg>
+        </button>
+        <p id="speak-status" class="speak-status"></p>
+        <div id="speak-spinner" class="lds-spinner" hidden><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div></div>
       </div>
     </div>
 
@@ -460,7 +491,7 @@
             <span class="options-label">Check for new data</span>
           </li>
           <li class="options-row" id="opt-login" nav-selectable="true">
-            <span class="options-label" id="opt-login-label">Log In to sync across devices</span>
+            <span class="options-label" id="opt-login-label">Account</span>
           </li>
           <li class="options-row" id="opt-my-foods" nav-selectable="true">
             <span class="options-label">My Foods</span>
@@ -591,7 +622,7 @@
         <span class="auth-dot" aria-hidden="true"></span>
       </div>
       <div class="panel-content">
-        <p class="hint">Log in to sync your foods and diary across devices.</p>
+        <p class="hint">Log in to use the app. Your foods and diary sync across devices.</p>
         <div class="input-wrap">
           <input id="input-login-email" type="email" placeholder=" " autocomplete="email" nav-selectable="true">
           <label for="input-login-email">Email address</label>
@@ -665,6 +696,6 @@
 
   </div>
   <script src="js/vendor/zxing.min.js"></script>
-  <script src="app.js?v=3.0.48"></script>
+  <script src="app.js?v=3.0.50"></script>
 </body>
 </html>

@@ -11,7 +11,7 @@ test('the loading panel and spinner are visible from markup/CSS alone, with no J
   await page.goto('/');
   await expect(page.locator('#panel-loading')).toHaveAttribute('active', 'true');
   await expect(page.locator('#panel-loading')).toBeVisible();
-  await expect(page.locator('.lds-spinner')).toBeVisible();
+  await expect(page.locator('#panel-loading .lds-spinner')).toBeVisible();
   await expect(page.locator('.loading-heading')).toHaveText('Loading…');
 
   // Every other panel must still be inactive/hidden without JS ever running.

@@ -1,5 +1,12 @@
 const { test, expect } = require('@playwright/test');
 const path = require('path');
+const { seedLoggedIn } = require('./helpers');
+
+// Login is required to get past the login screen to the Diary.
+test.beforeEach(async ({ page }) => {
+  await seedLoggedIn(page);
+  await page.route('https://api.calories.elliscode.com/**', function (route) { route.abort(); });
+});
 
 test('shows the loading panel with file count/name/progress while syncing, then Diary', async ({ page }) => {
   await page.route('https://calories.elliscode.com/manifest.json', function (route) {

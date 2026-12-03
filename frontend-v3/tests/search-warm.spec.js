@@ -21,7 +21,7 @@ test('opening Search from Diary fires a warm request to /search', async ({ page 
   await goToSearchFromDiary(page);
   await page.waitForTimeout(100);
 
-  expect(calls).toEqual([{ action: 'warm' }]);
+  expect(calls).toEqual([{ action: 'warm', csrf: 'test-csrf' }]);
 });
 
 test('opening Search for a recipe ingredient also fires a warm request to /search', async ({ page }) => {
@@ -42,7 +42,7 @@ test('opening Search for a recipe ingredient also fires a warm request to /searc
   await page.locator('#btn-recipe-add-ingredient').click();
   await page.waitForTimeout(100);
 
-  expect(calls).toEqual([{ action: 'warm' }]);
+  expect(calls).toEqual([{ action: 'warm', csrf: 'test-csrf' }]);
 });
 
 test('a warm call in flight blocks the first real search debounce from firing until it settles', async ({ page }) => {
@@ -68,7 +68,7 @@ test('a warm call in flight blocks the first real search debounce from firing un
   // debounce fire for 'apple' was dropped rather than queued — same
   // "drop, don't queue" tradeoff two real searches already have between
   // each other.
-  expect(calls).toEqual([{ action: 'warm' }]);
+  expect(calls).toEqual([{ action: 'warm', csrf: 'test-csrf' }]);
 
   resolveWarm();
   await page.waitForTimeout(100);
@@ -76,5 +76,5 @@ test('a warm call in flight blocks the first real search debounce from firing un
   // A fresh keystroke once warm has settled is free to fire for real.
   await page.fill('#input-search', 'apple2');
   await page.waitForTimeout(600);
-  expect(calls).toEqual([{ action: 'warm' }, { query: 'apple2' }]);
+  expect(calls).toEqual([{ action: 'warm', csrf: 'test-csrf' }, { query: 'apple2', csrf: 'test-csrf' }]);
 });

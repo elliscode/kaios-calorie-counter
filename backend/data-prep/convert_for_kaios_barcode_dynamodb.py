@@ -250,8 +250,8 @@ def parse_upc_replacement_file(file_path: str):
             line = f.readline()
     return output
 
-# Mirrors backend/lambda/calorie_api/search.py's _normalize_for_search /
-# _tokenize exactly — precomputing tokens here (once, at data-generation
+# Mirrors backend/lambda/calorie_api/text_match.py's normalize_for_search /
+# tokenize exactly — precomputing tokens here (once, at data-generation
 # time) instead of on every Lambda cold start, since the underlying names
 # are static between regenerations of this file.
 _search_punctuation_re = re.compile(r"[.,/#!$%^&*;:{}=\-_`~()'\"?\[\]\\|<>+@]")

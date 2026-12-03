@@ -1,6 +1,12 @@
 const { test, expect } = require('@playwright/test');
 const path = require('path');
-const { pressSoftKey } = require('./helpers');
+const { pressSoftKey, seedLoggedIn } = require('./helpers');
+
+// Login is required to get past the login screen to the Diary.
+test.beforeEach(async ({ page }) => {
+  await seedLoggedIn(page);
+  await page.route('https://api.calories.elliscode.com/**', function (route) { route.abort(); });
+});
 
 async function mockManifestWithCounter(page) {
   var calls = { manifest: 0 };

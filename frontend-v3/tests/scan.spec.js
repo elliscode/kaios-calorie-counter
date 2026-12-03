@@ -136,7 +136,7 @@ test('matching to an existing food adds it to the diary and proposes a UPC mappi
   await expect(page.locator('.food-row-name')).toHaveText('Apple, Raw');
 
   await expect.poll(function () { return mappingBody; }).toEqual({
-    csrf: null,
+    csrf: 'test-csrf',
     upc: '049000028913',
     foodId: '0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b',
     foodName: 'Apple, Raw',
@@ -280,7 +280,8 @@ test('left softkey returns to Search', async ({ page }) => {
 test('with "After I add a food" set to Modify servings, a lookup hit stops at the confirmation instead of auto-adding', async ({ page }) => {
   // beforeEach already navigated Diary -> Search; back out to Diary to
   // reach Options, then return the same way once the setting is flipped.
-  await pressSoftKey(page, 'SoftLeft');
+  // (Search's left softkey is Speak, so use the top bar's back arrow.)
+  await page.locator('#topbar-back').click();
   await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
   await pressSoftKey(page, 'SoftRight');
   await expect(page.locator('#panel-options')).toHaveAttribute('active', 'true');

@@ -3,7 +3,7 @@ import re
 
 from .utils import (
     format_response,
-    parse_body,
+    authenticate_user,
     dynamo,
     python_obj_to_dynamo_obj,
     dynamo_obj_to_python_obj,
@@ -23,15 +23,23 @@ def _normalize_upc(raw):
     return digits
 
 
-def lookup_upc_route(event):
-    body = parse_body(event.get("body"))
-    upc = _normalize_upc(body.get("upc"))
+# The branded-food record for a UPC ({name, upc, date, servings}), or None.
+# Also used by voice.py to fetch servings for a branded match.
+def get_upc_food(raw_upc):
+    upc = _normalize_upc(raw_upc)
     if not upc:
-        return format_response(event=event, http_code=400, body="A upc is required")
-
+        return None
     result = dynamo.get_item(TableName=UPC_TABLE_NAME, Key=python_obj_to_dynamo_obj({"upc": upc}))
     if "Item" not in result:
-        return format_response(event=event, http_code=404, body="No food found for this UPC")
+        return None
+    return {k: decimal_to_number(v) for k, v in dynamo_obj_to_python_obj(result["Item"]).items()}
 
-    item = {k: decimal_to_number(v) for k, v in dynamo_obj_to_python_obj(result["Item"]).items()}
+
+@authenticate_user
+def lookup_upc_route(event, user_id, body):
+    if not _normalize_upc(body.get("upc")):
+        return format_response(event=event, http_code=400, body="A upc is required")
+    item = get_upc_food(body.get("upc"))
+    if item is None:
+        return format_response(event=event, http_code=404, body="No food found for this UPC")
     return format_response(event=event, http_code=200, body=item)

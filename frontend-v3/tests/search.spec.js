@@ -27,14 +27,15 @@ test('quick add: clicking a result commits it with the default g serving', async
   await expect(page.locator('#sum-calories')).toHaveText('52');
 });
 
-test('left softkey abandons the tray and returns to Diary', async ({ page }) => {
+// The left softkey on Search is "Speak" (see speak.spec.js) — Back is Backspace.
+test('Backspace abandons the tray and returns to Diary', async ({ page }) => {
   await goToSearchFromDiary(page);
   await page.fill('#input-search', 'a');
   await page.waitForTimeout(250);
   await page.keyboard.press('ArrowDown'); // focus first result
   await pressSoftKey(page, 'SoftRight'); // queue it in the tray
 
-  await pressSoftKey(page, 'SoftLeft'); // back out
+  await page.keyboard.press('Backspace'); // back out (focus is on a result row, not the text field)
   await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
   await expect(page.locator('#diary-empty')).toBeVisible(); // tray was discarded, nothing added
 });
