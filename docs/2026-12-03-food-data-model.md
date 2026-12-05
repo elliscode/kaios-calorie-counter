@@ -1,8 +1,9 @@
 # Food Chain — Food Data Model (planning draft)
 
-**Status:** plan only, nothing implemented. Written 2026-12-03.
+**Status:** plan only, nothing implemented. Written 2026-12-03; storage
+layout decided 2026-12-05 (§1a).
 **Scope:** the catalog (what foods *are*), nutrition, and how logging turns a
-food into a diary entry. Storage technology is still open (see §11). Product
+food into a diary entry. Storage is decided in §1a. Product
 direction (simple vs taxonomy mode, contributions, gamification) is in the
 Food Chain product doc ([2026-12-03-food-chain-product.md](2026-12-03-food-chain-product.md)); this doc only covers the data underneath it.
 
@@ -85,6 +86,168 @@ Nutrients are copied in at log time and never looked up again. **Keep this.**
 
 ---
 
+## 1a. Decided: storage layout (stage 1)
+
+Stage 1 is getting rid of the bundled JSON core-food catalog that phones
+download today. The rule for where data goes:
+
+> **Things go in the food table. Relationships between things go in files.**
+
+**Two tables, split by who can see the data:**
+
+| Table | Holds | Visible to |
+|---|---|---|
+| **App table** (today's calorie-counter table) | Everything personal: your own foods and recipes (Grandma's bathtub mayonnaise), diary, preferences, last-used servings, plus pending submissions | Only the owner (encrypted per user, synced as today) |
+| **Food table** (new) | Only global foods everyone can see: USDA, branded, approved community foods and recipes, categories, families, packages | Everyone |
+
+The organization files (lineage, `upc_map`, aliases, search index) describe
+**only the food table**. Personal foods never appear in them or in global
+search. A personal recipe can use global foods as ingredients (by ID), but
+nothing global ever points at a personal food. A personal food only reaches
+the food table if its owner submits it and it's approved; the approved copy
+is a new global row, and the personal original stays in the app table.
+
+### The food table (DynamoDB)
+
+A new table, separate from the calorie-counter table and keyed by `id` only
+(no sort key), like today's UPC table. It holds **one row per thing that has
+an identity**, with a `kind` attribute; everything else is ordinary dynamic
+Dynamo attributes, so fields can be added later without migrations.
+
+| `kind` | What it is | What's on the row |
+|---|---|---|
+| `food` | Anything loggable: USDA foods, branded products, approved community foods | Name, brand, core nutrition, **servings embedded as a list**, the §3 envelope |
+| `recipe` | A food made of other foods | Same as `food`, plus its **ingredients and cooked yield embedded** (they define the recipe; change them and it's a different food) |
+| `category` | "Sandwich cookie" | Name, description, suggested serving units. Small |
+| `family` | "Oreo" | Name, brand, `default_food_id`. Small |
+| `package` | "Oreo Family Size" | Name, net weight, contents |
+
+- **Servings live inside their food row**, each with a short key that never
+  changes within that food. The serving ID the diary, UPC map and recipe
+  ingredients point at is `{foodId}:{servingKey}`. Servings are small and
+  always read with their food, so separate rows would only add reads.
+- **Nutrition profiles are embedded too** (core nutrition, serving overrides,
+  a recipe's calculated and override profiles). An approved correction
+  replaces the embedded profile; the previous one is kept in the row's
+  provenance history rather than as a row of its own.
+- **Categories and families are rows** even though they're small, so they
+  have stable IDs that the organization files, contributions and points can
+  point at.
+- **IDs:** new rows get a random base62 string (`[a-zA-Z0-9]`, 22–32
+  characters). **Existing IDs are kept exactly as they are**, hyphens
+  included: diary entries, recipe ingredients, last-used servings and usage
+  counts all reference today's UUIDs. The column only has to be a unique
+  string.
+- Every lookup is a `GetItem` (or `BatchGetItem`) by ID. Nothing in the
+  table is queried by anything other than ID.
+
+### Organization files
+
+Every edge between rows (who belongs to what, what a barcode means, what
+something is also called) lives in files, **not in Dynamo**. Each is its own
+compressed file in S3, the same pattern as today's `output_search_index.pkl`
+(56 MB, about 1.5 s to load). How they're loaded and changed is in "Lambda
+lifecycle" below.
+
+| File | Key → value |
+|---|---|
+| `categories` | category ID → { parent ID, family IDs, generic food IDs } |
+| `families` | family ID → { category IDs, variant food IDs } |
+| `packages` | package ID → { contents: [{ food ID, servingKey, count }] } |
+| `upc_map` | normalized GTIN-14 → { package ID or food ID, servingKey, quantity } |
+| `aliases` | food/family ID → extra search names |
+| `serving_units` | the shared ServingUnit vocabulary (§4.4) |
+| `search_index` | tokenized names → IDs, for foods and families (replaces today's pickle) |
+| `popularity` | food ID → global usage score (ranking only, §6) |
+
+Why files rather than Dynamo for these:
+- "Every variant in this family", "every family in this category" and
+  "what's in this package" each need a GSI or adjacency-list tricks in
+  Dynamo. In memory they're dictionary lookups.
+- Reorganizing (moving 200 foods into a new category) is rewriting a file,
+  not hundreds of writes. With S3 versioning on, a bad change rolls back by
+  restoring the file's previous version.
+
+### Lambda lifecycle: load once, write through, eventually consistent
+
+1. **Load at cold start.** When a Lambda execution environment starts (module
+   import, before the first request), it loads every organization file
+   (`upc_map`, `families`, `categories`, `packages`, `aliases`,
+   `serving_units`, `search_index`, `popularity`) into memory, and keeps
+   them for the life of that environment. Requests only ever read the
+   in-memory copies.
+2. **Permanent changes edit the files.** When something changes for good
+   (an approval adds a food to a family, a UPC is mapped, a package is
+   defined), the Lambda handling it writes the change to the affected
+   file(s) in S3.
+3. **No reload.** Neither the environment that made the change nor any other
+   warm environment reloads. Each keeps serving the copy it loaded at its own
+   cold start, and **picks up changes at its next cold start**. Changes
+   propagate eventually: new environments see them immediately, old ones as
+   Lambda recycles them.
+
+This keeps requests fast and simple (no per-request S3 reads, no cache
+invalidation) at the cost of a staleness window, which is fine for catalog
+organization: nobody needs a new family grouping visible within seconds.
+Consequences worth designing for:
+
+- **Edits are read-modify-write against S3, never against memory.** An
+  environment's in-memory copy may be hours old, so writing it back would
+  undo every change made since it loaded. A change re-reads the current file
+  from S3, applies just that change, and writes it back.
+- **Concurrent edits use conditional writes.** Two approvals at the same
+  moment must not overwrite each other: write with `If-Match` on the ETag
+  just read, and on a conflict re-read and re-apply. (Volume is low, so
+  conflicts are rare, but a lost UPC mapping would be silent.)
+- **The editor doesn't see its own change** until a cold start. An admin who
+  approves a food and immediately scans its barcode may get the old answer.
+  Expected behaviour, not a bug.
+- **Food rows are not eventually consistent.** Rows in the food table are
+  read with `GetItem` per request, so a changed row (corrected nutrition) is
+  visible at once. Only the relationships in files lag.
+- **One file per concern,** so a change rewrites only what it touches. A new
+  UPC mapping rewrites `upc_map`, not the search index.
+
+### Where edits come from
+
+1. **User-owned foods and recipes stay in the calorie-counter table**,
+   encrypted per user and synced exactly as today, while they're private or
+   waiting for approval. They are never in the food table in that state.
+2. A submission or correction is a pending item in the calorie-counter
+   table, like `submitted_food` today.
+3. **On approval**, the food is copied into the food table as a shared row,
+   and its lineage (category, family, package, UPCs, aliases, search
+   entry) is written into the organization files, as described above.
+4. The files in S3 are the source of truth. There's no separate build step;
+   S3 versioning keeps the history.
+
+### The UPC table goes away
+
+- The roughly 450K branded USDA records become `food` rows, flagged
+  `source: usda_branded, status: unreviewed`. Many are near-duplicates; the
+  first import is one row per record anyway, and families and merges happen
+  later in the organization files (never auto-merge, §9).
+- Barcode → food mappings move to `upc_map`.
+- The raw USDA jsonl stays in S3 as the immutable original, for
+  re-deriving. It is not a lookup table.
+- The UPC table is deleted after the cutover.
+
+### The phone: no offline search
+
+- Search and barcode lookup are **online only**, served by the Lambda from
+  its in-memory organization files.
+- The phone keeps a **cache of the last 250 distinct foods logged**, ordered
+  by when each was last logged, plus all of the user's own foods and
+  recipes. Most people eat the same things, so that covers re-logging, the
+  Recent list and Speak matching against familiar foods.
+- The cache is filled from diary logs: logging a food puts its full row in
+  the cache and pushes out the oldest. It's refreshed by fetching full rows
+  by ID (`BatchGetItem` through the API).
+- Diary history never needs the catalog, because entries are snapshots
+  (§4.9).
+
+---
+
 ## 2. Entity overview
 
 ```
@@ -117,18 +280,29 @@ unit is shared by thousands of foods.
 `family_id`.** A generic USDA food ("Apple, raw") is a Food without one. This
 keeps the handoff's taxonomy without inventing a second loggable type.
 
+**Where each entity is stored (§1a):** Category, Family, Food (including
+recipes) and Package are rows in the food table. FoodServing and
+NutritionProfile are embedded inside their food's row. UpcMapping and
+every arrow in the diagram above that isn't "contains its own
+servings/ingredients" are entries in the organization files. ServingUnit is
+a shared vocabulary file (`serving_units`). Field names in §4 are the logical
+model; where a field below is an ID pointing at another thing (for example
+`family_id`, `category_ids`), it lives in the files, not on the row.
+
 ---
 
 ## 3. Common fields (every catalog record)
 
 Every Category, Family, Food, FoodServing, Package, UpcMapping and
 NutritionProfile carries the same envelope, so ownership, moderation and
-provenance work the same way on each part independently.
+provenance work the same way on each part independently. (For embedded parts
+like a FoodServing, the envelope is a field on the embedded object; for
+UpcMapping it's on the entry in the `upc_map` file.)
 
 | Field | Type | Notes |
 |---|---|---|
-| `id` | UUID | v4 for new records. Keep existing v5 USDA IDs and v4 user IDs unchanged (§10) |
-| `scope` | `SYSTEM` \| `PUBLIC` \| `USER` | Who it belongs to. SYSTEM = seeded source data (USDA); PUBLIC = community catalog |
+| `id` | string | Random base62 for new records. Existing UUIDs (v5 USDA, v4 user) are kept unchanged (§1a, §10) |
+| `scope` | `SYSTEM` \| `PUBLIC` \| `USER` | Who it belongs to. SYSTEM = seeded source data (USDA); PUBLIC = community catalog. **USER records live in the calorie-counter table**, encrypted per user, until approved; the food table only ever holds SYSTEM and PUBLIC rows (§1a) |
 | `owner_user_id` | UUID? | Required when `scope = USER`; creator for PUBLIC |
 | `status` | `PENDING` \| `APPROVED` \| `REJECTED` \| `SUPERSEDED` | Independent of scope. USER records are usable by their owner regardless |
 | `superseded_by` | UUID? | Set with `SUPERSEDED`; search and logging follow it |
@@ -213,12 +387,13 @@ one food:
 
 **FoodServing** — one way to measure one food. **This is the ID a diary
 entry and a UPC mapping point at** (the handoff's "serving plus its
-multiplier"):
+multiplier"). Stored **embedded in its food's row** as a list (§1a);
+ServingUnit is the `serving_units` organization file.
 
 | Field | Notes |
 |---|---|
-| `id` | UUID, stable, referenced by diary entries, UPC mappings, recipe ingredients and last-serving memory |
-| `food_id` | Owner |
+| `key` | Short key, unique and never reused within the food. The full serving ID is `{foodId}:{key}`, referenced by diary entries, `upc_map`, recipe ingredients and last-serving memory |
+| `food_id` | Implicit: the row it's embedded in |
 | `unit_id` | → ServingUnit |
 | `amount` | How many units this serving is: 3 (cookies), 1 (can), 100 (g) |
 | `label` | Optional display override: "1 sandwich (2 slices)", "medium" |
@@ -310,18 +485,20 @@ this** (copies the contents into a new USER recipe; never automatic).
 
 ### 4.8 UpcMapping (canonical layer)
 
+An entry in the `upc_map` organization file. **Not a table** (§1a).
+
 | Field | Notes |
 |---|---|
 | `upc` | Normalized GTIN-14 string. Store zero-padded so UPC-A, EAN-13 and GTIN-14 of the same item compare equal |
-| `package_id` | → Package (not a Food) |
-| `default_food_serving_id` | Optional pre-selected serving (today's `servingName` / `servingQuantity`) |
-| `raw_source_ref` | Pointer into the immutable raw table (`fdc_id`, publication date) |
+| `package_id` | → Package, or a food ID directly for the common single-food case |
+| `default_food_serving_id` | Optional pre-selected serving (`{foodId}:{key}`) and quantity (today's `servingName` / `servingQuantity`) |
+| `raw_source_ref` | Pointer into the immutable raw USDA jsonl in S3 (`fdc_id`, publication date) |
 | `match` | `{ method, confidence, matched_on: ["name", "brand", "per100g", "serving"] }` |
-| envelope | `status` + `provenance.approved_by`. Uncertain matches stay `PENDING` |
+| envelope | `provenance.approved_by` etc., kept on the entry. Only approved mappings are in `upc_map`; uncertain matches wait as pending review items in the calorie-counter table |
 
-The raw UPC table and search pickle **stay exactly as they are**: read-only
-source data. Matching writes only UpcMapping, Package and (if new) Food
-candidates.
+The raw USDA jsonl stays read-only. Matching writes only to the
+organization files (approved mappings, read-modify-write as in §1a) and to
+pending review items in the calorie-counter table.
 
 ### 4.9 DiaryEntry (snapshot)
 
@@ -396,6 +573,11 @@ of it gives 473.7 kcal, `source = RECIPE_CALCULATED`, `grams = 250`.
 
 ## 6. Search and family-first logging
 
+- **Search is server-side only**, from the `search_index` file the Lambda
+  loaded at cold start (so a newly approved food shows up in search once
+  environments recycle, §1a); there's no offline search. The phone's offline set is the
+  last-250-foods cache plus the user's own foods and recipes (§1a), which
+  can be searched locally as a quick first pass before the server answers.
 - The search index holds Families **and** Foods. A family hit shows "Oreo
   (3 kinds)"; picking it logs `default_food_id` with its default serving and
   offers a variant switch on the serving screen.
@@ -444,8 +626,8 @@ contribution system, not here.
 
 ```
 scan UPC
-  → UpcMapping (APPROVED)? ──yes──▶ Package → food / serving picker
-  → no: raw UPC record (immutable table)
+  → upc_map (in memory since cold start)? ──yes──▶ GetItem package/food row → food / serving picker
+  → no: raw USDA record (looked up in the immutable source while importing, not at scan time)
         → candidates = deterministic search over Foods (core first, then approved catalog)
         → score: normalized name + brand tokens, flavor/variant words,
                  per-100 g nutrition distance, serving size similarity
@@ -455,6 +637,11 @@ scan UPC
         → nothing                            → PENDING Food + Package candidates from the raw record
 ```
 
+- After the stage 1 import, every raw branded record already has a food row
+  and a `upc_map` entry, so the "no" branch mostly runs offline as a cleanup
+  job (attaching duplicate rows to one family, building packages), not on
+  scan. Its results are edits to the organization files, never writes
+  to a UPC table.
 - Never merge two existing Foods or Families automatically. Only attach new
   Packages or UPCs to existing ones.
 - Per-100 g distance (for example, normalized L1 distance across kcal, fat,
@@ -469,12 +656,16 @@ scan UPC
 
 | Today | Becomes |
 |---|---|
-| Catalog / user food `{id, name, servings[]}` | Food, same `id`; `kind = GENERIC`; scope SYSTEM (USDA), PUBLIC (approved files) or USER |
+| USDA foundation/survey foods and approved-food files (`s3/*.json`, listed in `manifest.json`) | Food rows in the food table, same `id`; `kind = GENERIC`; scope SYSTEM (USDA) or PUBLIC (approved files) |
+| User foods and recipes (`user_food#` / `user_recipe#`) | **Stay in the calorie-counter table** (USER scope), converted to the new shape in place; they only move to the food table if submitted and approved |
+| UPC table (about 454K branded records) | One food row each, `source: usda_branded, status: unreviewed`, plus a `upc_map` entry each. **Delete the table after the cutover** |
+| `manifest.json` + the phone's catalog download | Retired. The phone keeps the last-250 cache instead (§1a) |
+| Search pickle (`output_search_index.pkl`) | Rebuilt once as the `search_index` organization file, over all food and family rows; edited in place after that |
 | Its `g` serving (quantity 100 or otherwise) | `core_nutrition` PER_100G, normalized to 100 g, plus a `g` FoodServing (`amount 1`, `gram_weight 1`) |
 | Each other serving `{name, quantity, …nutrients}` | FoodServing (unit matched or created from `name`, `amount = quantity`). If a `g` serving exists, back-solve `gram_weight` from calories (flagged `estimated`) and keep the original values as `nutrition_override` until reviewed |
 | Food with no `g` serving | Each serving keeps its values as `nutrition_override`; no core (resolution step 1/4) |
 | Recipe `{type: recipe, ingredients, servingsCount, servings}` | Food `kind = RECIPE`; ingredients' `foodId` + `servingName` resolved to `food_serving_id` where possible; existing snapshots kept as `snapshot`; Total weight → `cooked_yield_g` |
-| `s3/*-upc-mappings.json` | Package (single food) + UpcMapping, status APPROVED, provenance `MANUAL` |
+| `s3/*-upc-mappings.json` | Folded into `upc_map` (approved entries, provenance `MANUAL`); these win over the USDA-derived entry for the same UPC |
 | Diary entries | Unchanged, read as `schema 1`. Optionally backfill `food_serving_id` by matching `foodId` + `servingName` |
 | `lastServings` / `usageCounts` (keyed by food ID + serving name) | Re-keyed to `food_serving_id` |
 | Families / categories | Don't exist yet. Created gradually by contributors; nothing requires them to log |
@@ -484,48 +675,56 @@ overrides until a person approves a derived core.
 
 ---
 
-## 11. Storage options (open)
+## 11. Storage (decided)
 
-The model is relational (many-to-many categories, package contents, recipe
-graphs, moderation queries), which points to **PostgreSQL for the catalog**.
-Two layouts to decide between:
+See §1a for the full layout. In short:
 
-- **Postgres catalog + Dynamo user data.** The catalog (Category, Family,
-  Food, FoodServing, NutritionProfile, Package, UpcMapping, moderation) lives
-  in Postgres. User-scoped records (USER foods and recipes, diary,
-  preferences) stay in today's encrypted Dynamo partitions, which already
-  sync well. Devices keep downloading a **compiled catalog snapshot**
-  (today's manifest + JSON files, generated from Postgres), so logging stays
-  offline-first.
-- **All Dynamo.** Possible with adjacency-list items (`FOOD#id` /
-  `SERVING#id`, `FAMILY#id` / `FOOD#id`, GSIs for UPC and status), but
-  moderation queues, "all variants in category X" and recipe graph checks get
-  awkward.
+| Data | Where |
+|---|---|
+| Shared foods, recipes, categories, families, packages (SYSTEM / PUBLIC) | **Food table** (DynamoDB, PK `id` only), servings and nutrition embedded |
+| Relationships: categories, families, packages, `upc_map`, aliases, serving units, search index, popularity | **Organization files** in S3 (one per concern, versioned), loaded into Lambda memory at cold start and edited in S3 without reloading (§1a) |
+| User foods and recipes (USER, private or pending), diary, preferences, submissions, moderation queue | **Calorie-counter table**, as today (encrypted per user where it is today) |
+| Raw USDA branded data | Immutable jsonl in S3, for re-deriving only |
 
-Either way, the device-side shape is a **flattened, resolved catalog**: Foods
-with their FoodServings and pre-resolved per-serving nutrition, so the phone
-doesn't need the resolution engine to log. Taxonomy mode fetches the full
-graph on demand.
+Postgres was considered for the relational parts and dropped: keeping
+relationships in in-memory files gives the same easy queries
+without running a database.
+
+The phone gets rows **pre-resolved** for logging: each food in its cache
+carries its servings with nutrition already worked out, so the phone doesn't
+need the resolution engine (§5) to log. Taxonomy mode fetches the full rows
+and relationships on demand.
 
 ---
 
 ## 12. Open questions
 
-1. Postgres + Dynamo split vs all Dynamo (§11).
-2. Can a Package contain Packages (a case of 6 variety packs)? The proposal
+1. Cold-start budget once every organization file loads at startup:
+   `search_index` over all ~460K food rows (today's pickle is 56 MB and loads
+   in about 1.5 s) plus `upc_map` (an estimated 10–20 MB compressed) and the
+   rest. Load them in parallel? Load rarely-used files lazily on first use?
+2. Does the last-250 cache sync across a user's devices (derived from the
+   synced diary, so it could be rebuilt on each device), or is it per device?
+3. Is "until the environment recycles" an acceptable staleness bound, or
+   should an environment reload its files once they're older than some
+   maximum age (say 24 h)? Warm environments can live for hours.
+4. Rewriting `search_index` (tens of MB) on every approval is fine at today's
+   volume. If approvals get frequent, batch them (approve many, write
+   once)?
+5. Can a Package contain Packages (a case of 6 variety packs)? The proposal
    is to allow it in the schema (`contents[].package_id`) but not in the
    first UI.
-3. Auto-approve threshold for high-confidence UPC → existing Package
+6. Auto-approve threshold for high-confidence UPC → existing Package
    attachments, or always review?
-4. Does a family-level search hit log the default variant immediately, or
+7. Does a family-level search hit log the default variant immediately, or
    always ask?
-5. Which nutrients are in the registry at launch (just the macros plus
+8. Which nutrients are in the registry at launch (just the macros plus
    caffeine and alcohol as today, or the full label panel)?
-6. Does display rounding follow the source precision everywhere, or only in
+9. Does display rounding follow the source precision everywhere, or only in
    taxonomy mode?
-7. Liquids: is `PER_100ML` a first-class core basis, or is everything
+10. Liquids: is `PER_100ML` a first-class core basis, or is everything
    normalized to grams via density?
-8. How a user's variation displaces the original in search when the original
-   later gets a better approved version.
-9. Keep `ESTIMATE` as a Food kind, or make voice and guesstimate entries
+11. How a user's variation displaces the original in search when the original
+    later gets a better approved version.
+12. Keep `ESTIMATE` as a Food kind, or make voice and guesstimate entries
    catalog-less diary entries (`food_id: null`, as today)?
