@@ -37,6 +37,12 @@ body.dark .list-row-empty {
   white-space: nowrap;
 }
 
+/* "This entry has a note" marker after a diary row's name. */
+.food-row-note-mark {
+  color: #999;
+  font-size: 0.85em;
+}
+
 .food-row-serving {
   flex: 1;
   color: #666;

@@ -7,6 +7,9 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lambda"))
 
 from calorie_api.matching import (  # noqa: E402
+    apply_stated_calories,
+    match_spoken_item,
+    transcribed_note,
     canonical_unit,
     choose_serving,
     match_item,
@@ -176,6 +179,45 @@ class MatchItemTests(unittest.TestCase):
         gone = {**CHILI, "deleted": True}
         r = match_item(item(name="chili", search_terms="chili", unit="cup", estimated_calories=260), [gone], CATALOG)
         self.assertEqual(r["foodId"], "cat-chili")
+
+
+class SpokenItemTests(unittest.TestCase):
+    def test_note_uses_the_spoken_words(self):
+        r = match_spoken_item(item(name="Jelly donut", spoken_text="and  a jelly donut too", search_terms="donut jelly",
+                                   unit="donut", estimated_calories=290), [], CATALOG)
+        self.assertEqual(r["note"], "Transcribed from: and a jelly donut too")
+
+    def test_note_falls_back_to_the_name(self):
+        r = match_spoken_item(item(name="Pad thai", search_terms="pad thai", estimated_calories=650), [], CATALOG)
+        self.assertEqual(r["note"], "Transcribed from: Pad thai")
+
+    def test_stated_calories_override_a_matched_food(self):
+        # 2 medium apples = 190 cal; the speaker said 250 (within 2x, so the apple still matches).
+        r = match_spoken_item(item(name="two apples", search_terms="apple", unit="medium", quantity=2,
+                                   estimated_calories=190, stated_calories=250), [], CATALOG)
+        self.assertEqual((r["kind"], r["foodId"], r["quantity"], r["calories"], r["caloriesOverride"]),
+                         ("food", "apple", 2, 250, 250))
+
+    def test_stated_calories_far_from_the_match_become_a_guess_at_that_number(self):
+        r = match_spoken_item(item(name="apple pie slice", search_terms="apple", unit="medium",
+                                   estimated_calories=95, stated_calories=410), [], CATALOG)
+        self.assertEqual((r["kind"], r["calories"]), ("guess", 410))
+        self.assertNotIn("caloriesOverride", r)
+
+    def test_no_stated_calories_leaves_the_match_alone(self):
+        r = match_spoken_item(item(name="apple", search_terms="apple", unit="medium", estimated_calories=95,
+                                   stated_calories=None), [], CATALOG)
+        self.assertEqual(r["calories"], 95)
+        self.assertNotIn("caloriesOverride", r)
+
+    def test_apply_stated_calories_on_a_guess_and_branded(self):
+        self.assertEqual(apply_stated_calories({"kind": "guess", "calories": 100}, 160),
+                         {"kind": "guess", "calories": 160})
+        self.assertEqual(apply_stated_calories({"kind": "branded", "calories": 100}, 160),
+                         {"kind": "branded", "calories": 160, "caloriesOverride": 160})
+
+    def test_transcribed_note_of_nothing_is_empty(self):
+        self.assertEqual(transcribed_note("  "), "")
 
 
 if __name__ == "__main__":

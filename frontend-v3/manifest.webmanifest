@@ -24,7 +24,7 @@
     "permissions": {
       "audio-capture": ""
     },
-    "version": "3.0.50",
+    "version": "3.0.52",
     "developer": {
         "name": "elliscode",
         "url": "http://www.elliscode.com"

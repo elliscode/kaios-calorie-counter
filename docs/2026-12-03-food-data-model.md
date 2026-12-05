@@ -339,6 +339,7 @@ Extends today's entry; old entries stay valid as-is.
 | `nutrients` | `{ energy_kcal: 0, caffeine_mg: 87, … }`, flattened values in registry keys |
 | `nutrition_source` | `CORE` \| `SERVING_OVERRIDE` \| `RECIPE_CALCULATED` \| `RECIPE_OVERRIDE` \| `ESTIMATED` (§5) |
 | `log_method` | `SEARCH`, `BARCODE`, `VOICE`, `LABEL_PHOTO`, `QUICK_ADD`. Feeds logging-quality later |
+| `note` | Free text, user-editable. Shipped in v3.0.52: Speak fills it with `Transcribed from: <the words that produced this entry>`, the raw material for a future "learn from mistakes" mode |
 | `schema` | `2`. Old flat entries are read as schema 1 (nutrients as top-level keys) |
 
 **Editing:** open via `food_id` / `food_serving_id` when they still resolve.

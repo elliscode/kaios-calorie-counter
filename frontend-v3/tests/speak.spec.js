@@ -114,6 +114,91 @@ test('Done uploads a WAV and adds every item straight to the diary', async ({ pa
   expect(header.length).toBeGreaterThan(44 + 1.4 * 16000 * 2);
 });
 
+async function speakAndRespond(page, response) {
+  await page.route('https://api.calories.elliscode.com/voice/log', function (route) {
+    route.fulfill({ contentType: 'application/json', body: JSON.stringify(response) });
+  });
+  await openSpeakAndRecord(page);
+  await page.evaluate(function () { window.__feedAudio(1, 0.2); });
+  await page.locator('#sk-center').click();
+  await expect(page.locator('#panel-diary')).toHaveAttribute('active', 'true');
+}
+
+function diaryEntries(page) {
+  return page.evaluate(function () {
+    return state.diaryEntries.filter(function (e) { return !e.deleted; });
+  });
+}
+
+test('each Speak entry carries a "Transcribed from" note, editable on the entry', async ({ page }) => {
+  await speakAndRespond(page, { transcript: 'two apples and some pad thai', items: [
+    { spoken: 'two apples', kind: 'food', foodId: '0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b', name: 'Apple, Raw', servingName: '1 medium', quantity: 2, calories: 190,
+      note: 'Transcribed from: two apples' },
+    { spoken: 'some pad thai', kind: 'guess', name: 'Pad thai', calories: 650, note: 'Transcribed from: some pad thai' }
+  ] });
+  var entries = await diaryEntries(page);
+  expect(entries.map(function (e) { return e.note; }).sort()).toEqual(['Transcribed from: some pad thai', 'Transcribed from: two apples']);
+  await expect(page.locator('#panel-diary .food-row-note-mark')).toHaveCount(2);
+
+  await page.locator('#panel-diary .food-row', { hasText: 'Pad thai' }).click();
+  await expect(page.locator('#input-diary-note')).toHaveValue('Transcribed from: some pad thai');
+});
+
+test('a calorie number said out loud wins, and the macros scale with it', async ({ page }) => {
+  await speakAndRespond(page, { transcript: 'two apples, 250 calories', items: [
+    { spoken: 'two apples', kind: 'food', foodId: '0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b', name: 'Apple, Raw', servingName: '1 medium', quantity: 2,
+      calories: 250, caloriesOverride: 250, note: 'Transcribed from: two apples, 250 calories' }
+  ] });
+  var entry = (await diaryEntries(page))[0];
+  var plain = await page.evaluate(function () {
+    var food = state.foodsById['0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b'];
+    var serving = food.servings.filter(function (s) { return s.name === '1 medium'; })[0];
+    return buildDiaryEntry(food, serving, 2, null);
+  });
+  var ratio = 250 / plain.calories;
+  expect(entry.calories).toBe(250);
+  expect(entry.quantity).toBe(2);
+  expect(entry.servingName).toBe('1 medium');
+  expect(entry.carbohydrates).toBeCloseTo(plain.carbohydrates * ratio, 1);
+  expect(entry.protein).toBeCloseTo(plain.protein * ratio, 1);
+  await expect(page.locator('#sum-calories')).toHaveText('250');
+});
+
+test('a spoken recipe is saved as a recipe and one serving is logged', async ({ page }) => {
+  await speakAndRespond(page, { transcript: 'this is a recipe for scrambled eggs', items: [], recipe: {
+    name: 'Scrambled Eggs', servingsCount: 2, servingsEaten: 1, totalWeightG: null,
+    note: 'Transcribed from: this is a recipe for scrambled eggs',
+    ingredients: [
+      { kind: 'food', foodId: '0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b', name: 'Apple, Raw', servingName: '1 medium', quantity: 2, calories: 190 },
+      { kind: 'branded', name: 'QUEST BAR', servingName: 'bar', quantity: 1, calories: 180,
+        food: { name: 'QUEST BAR', upc: '000123', servings: [{ name: 'bar', quantity: 1, calories: 180, fat: 7, carbohydrates: 22, protein: 21 }] } },
+      { kind: 'guess', name: 'Salt', calories: 30 }
+    ]
+  } });
+  await expect(page.locator('.status-toast')).toHaveText('Saved Scrambled Eggs, added 1 serving (1 estimated)');
+
+  var recipe = await page.evaluate(function () {
+    return state.allFoods.filter(function (f) { return f.type === 'recipe' && f.name === 'Scrambled Eggs'; })[0];
+  });
+  expect(recipe.servingsCount).toBe(2);
+  expect(recipe.ingredients.length).toBe(3);
+  expect(recipe.ingredients[0].foodId).toBe('0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b'); // a local food stays linked
+  expect(recipe.ingredients[1]).toMatchObject({ foodId: null, upc: '000123', servingName: 'bar' });
+  expect(recipe.ingredients[2]).toMatchObject({ foodId: null, foodName: 'Salt', servingName: 'guess' });
+
+  var plainApples = await page.evaluate(function () {
+    var food = state.foodsById['0de56cfb-14a5-5bc1-ad1b-c93cceb61a2b'];
+    return buildDiaryEntry(food, food.servings.filter(function (s) { return s.name === '1 medium'; })[0], 2, null).calories;
+  });
+  var perServing = Math.round((plainApples + 180 + 30) / 2);
+
+  var entries = await diaryEntries(page);
+  expect(entries.length).toBe(1);
+  expect(entries[0]).toMatchObject({ foodId: recipe.id, servingName: 'serving', quantity: 1,
+    note: 'Transcribed from: this is a recipe for scrambled eggs' });
+  expect(Math.round(entries[0].calories)).toBe(perServing);
+});
+
 test('a matched food this device does not have falls back to a guesstimate', async ({ page }) => {
   await page.route('https://api.calories.elliscode.com/voice/log', function (route) {
     route.fulfill({ contentType: 'application/json', body: JSON.stringify({ transcript: '', items: [

@@ -24,7 +24,7 @@ import urllib.request
 
 import boto3
 
-from .matching import match_item, query_tokens, relaxed_score, MIN_COVERAGE
+from .matching import match_spoken_item, transcribed_note, query_tokens, relaxed_score, MIN_COVERAGE
 from .search import get_search_rows
 from .sync import _migrate_legacy_foods_blob
 from .text_match import tokens_match, match_score
@@ -56,7 +56,7 @@ MAX_ITEMS = 20
 
 s3 = boto3.client("s3")
 
-PROMPT = """You turn a short voice note into a food log. The speaker is describing what they ate or drank.
+PROMPT = """You turn a short voice note into a food log. The speaker is describing what they ate or drank, or describing a recipe.
 
 Only list foods and drinks the speaker actually said in this recording. Never invent items, and never take items from these instructions. If the audio is silent, too unclear to understand, or not about food, return an empty items list (and whatever transcript you could make out, or an empty string).
 
@@ -64,34 +64,59 @@ Return one item per distinct food or drink. Fold modifiers into the item they mo
 
 For each item:
 - name: a short human-readable description of what was said, keeping its size and modifiers.
+- spoken_text: the exact words from the transcript that describe this item, copied verbatim.
 - brand: the restaurant or brand if one was said or clearly implied, otherwise null.
 - search_terms: 2-4 plain lowercase words someone would type to find this food in a nutrition database, most important first, no brand, no sizes, no filler words.
 - quantity: how many units were eaten, as a number (default 1). "a couple" = 2, "half" = 0.5.
-- unit: the unit as spoken or implied: a size word ("small", "medium", "large"), a measure ("cup", "tbsp", "oz", "g", "slice", "piece", "can", "bottle") or the item itself. Use "serving" if nothing fits.
+- unit: the unit as spoken or implied: a size word ("small", "medium", "large"), a measure ("cup", "tbsp", "tsp", "oz", "g", "slice", "piece", "can", "bottle") or the item itself. Use "serving" if nothing fits.
 - estimated_grams: your best estimate of the total weight eaten in grams (for drinks, the weight of the liquid), or null if you truly cannot estimate.
-- estimated_calories: your best estimate of the total calories for this item as described, including modifiers.
+- stated_calories: ONLY if the speaker said a calorie number for this item, the total calories for the whole quantity of this item (e.g. "two bars, 200 calories each" = 400). Otherwise null. Never fill this in from your own estimate.
+- estimated_calories: your best estimate of the total calories for this item as described, including modifiers. If stated_calories is set, use the same number.
+
+Recipes: only when the speaker says they are describing a recipe (e.g. "this is a recipe for...", "here's how I make...", "recipe:"), return a recipe object instead of putting its ingredients in items:
+- recipe.name: the dish's name, e.g. "Scrambled Eggs".
+- recipe.spoken_text: the exact words that introduced the recipe.
+- recipe.servings_count: how many servings the whole recipe makes ("two servings per recipe", "makes 4", "serves 6"); default 1.
+- recipe.servings_eaten: how many servings the speaker said they ate; default 1.
+- recipe.total_weight_g: the finished dish's total weight in grams if the speaker said it, otherwise null.
+- recipe.ingredients: one item per ingredient, in the same format as items, with quantity and estimates for the amount in the WHOLE recipe (not per serving).
+A list of foods someone ate is never a recipe unless they say so. When there is no recipe, set recipe to null. Foods mentioned outside the recipe still go in items.
 
 Ignore anything that is not food or drink. Also return the plain transcript of what was said."""
+
+ITEM_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "name": {"type": "STRING"},
+        "spoken_text": {"type": "STRING"},
+        "brand": {"type": "STRING", "nullable": True},
+        "search_terms": {"type": "STRING"},
+        "quantity": {"type": "NUMBER"},
+        "unit": {"type": "STRING"},
+        "estimated_grams": {"type": "NUMBER", "nullable": True},
+        "stated_calories": {"type": "NUMBER", "nullable": True},
+        "estimated_calories": {"type": "NUMBER"},
+    },
+    "required": ["name", "spoken_text", "search_terms", "quantity", "unit", "estimated_calories"],
+}
 
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "transcript": {"type": "STRING"},
-        "items": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "name": {"type": "STRING"},
-                    "brand": {"type": "STRING", "nullable": True},
-                    "search_terms": {"type": "STRING"},
-                    "quantity": {"type": "NUMBER"},
-                    "unit": {"type": "STRING"},
-                    "estimated_grams": {"type": "NUMBER", "nullable": True},
-                    "estimated_calories": {"type": "NUMBER"},
-                },
-                "required": ["name", "search_terms", "quantity", "unit", "estimated_calories"],
+        "items": {"type": "ARRAY", "items": ITEM_SCHEMA},
+        "recipe": {
+            "type": "OBJECT",
+            "nullable": True,
+            "properties": {
+                "name": {"type": "STRING"},
+                "spoken_text": {"type": "STRING"},
+                "servings_count": {"type": "NUMBER"},
+                "servings_eaten": {"type": "NUMBER"},
+                "total_weight_g": {"type": "NUMBER", "nullable": True},
+                "ingredients": {"type": "ARRAY", "items": ITEM_SCHEMA},
             },
+            "required": ["name", "servings_count", "ingredients"],
         },
     },
     "required": ["transcript", "items"],
@@ -102,7 +127,7 @@ class GeminiError(Exception):
     pass
 
 
-# Audio in, {"transcript": str, "items": [...]} out. Raises GeminiError on
+# Audio in, {"transcript": str, "items": [...], "recipe": {...} | None} out. Raises GeminiError on
 # any failure (network, non-200, blocked/empty answer, unparseable JSON).
 def extract_food_items(audio_b64, mime_type, api_key=None, model=None):
     api_key = api_key or GEMINI_API_KEY
@@ -151,7 +176,18 @@ def extract_food_items(audio_b64, mime_type, api_key=None, model=None):
     items = parsed.get("items") if isinstance(parsed, dict) else None
     if not isinstance(items, list):
         raise GeminiError("Gemini response had no items list")
-    return {"transcript": parsed.get("transcript") or "", "items": [i for i in items if isinstance(i, dict)][:MAX_ITEMS]}
+    recipe = parsed.get("recipe")
+    if isinstance(recipe, dict) and isinstance(recipe.get("ingredients"), list):
+        recipe["ingredients"] = [i for i in recipe["ingredients"] if isinstance(i, dict)][:MAX_ITEMS]
+        if not recipe["ingredients"]:
+            recipe = None
+    else:
+        recipe = None
+    return {
+        "transcript": parsed.get("transcript") or "",
+        "items": [i for i in items if isinstance(i, dict)][:MAX_ITEMS],
+        "recipe": recipe,
+    }
 
 
 # Atomic per-user, per-UTC-day counter. Counted before the Gemini call, so
@@ -313,15 +349,36 @@ def voice_log_route(event, user_id, body):
         return format_response(event=event, http_code=502, body="Couldn't process that recording, please try again")
     print(f"Transcript: {extracted['transcript']!r}, {len(extracted['items'])} items")
 
-    user_foods = _load_user_foods(user_id) if extracted["items"] else []
-    catalog = _load_catalog() if extracted["items"] else []
-    results = [
-        match_item(item, user_foods, catalog, find_branded=_make_branded_finder(item))
-        for item in extracted["items"]
-    ]
-    return format_response(
-        event=event,
-        http_code=200,
-        body={"transcript": extracted["transcript"], "items": results},
-        log_this=False,
-    )
+    recipe = extracted["recipe"]
+    if recipe:
+        print(f"Recipe: {recipe.get('name')!r}, {len(recipe['ingredients'])} ingredients")
+    if not extracted["items"] and not recipe:
+        return format_response(
+            event=event, http_code=200, body={"transcript": extracted["transcript"], "items": []}, log_this=False
+        )
+
+    user_foods = _load_user_foods(user_id)
+    catalog = _load_catalog()
+
+    def resolve(item):
+        return match_spoken_item(item, user_foods, catalog, find_branded=_make_branded_finder(item))
+
+    body = {"transcript": extracted["transcript"], "items": [resolve(item) for item in extracted["items"]]}
+    if recipe:
+        body["recipe"] = {
+            "name": (recipe.get("name") or "").strip() or "Spoken recipe",
+            "servingsCount": _positive_or(recipe.get("servings_count"), 1),
+            "servingsEaten": _positive_or(recipe.get("servings_eaten"), 1),
+            "totalWeightG": _positive_or(recipe.get("total_weight_g"), None),
+            "note": transcribed_note(recipe.get("spoken_text") or extracted["transcript"] or recipe.get("name")),
+            "ingredients": [resolve(item) for item in recipe["ingredients"]],
+        }
+    return format_response(event=event, http_code=200, body=body, log_this=False)
+
+
+def _positive_or(value, default):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default

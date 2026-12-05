@@ -21,12 +21,15 @@ var VOICE_LOG_URL = API_HOST + '/voice/log';
 // so a device that's been offline a while doesn't hang onto dead rows any
 // longer than the server would anyway.
 var TOMBSTONE_RETENTION_DAYS = 120;
-var APP_VERSION = '3.0.50';
+var APP_VERSION = '3.0.52';
 
 var SUMMARY_KEYS = ['calories', 'fat', 'carbohydrates', 'protein', 'caffeine', 'alcohol'];
+// Diary-entry/food fields that aren't nutrients — never scaled, summed or
+// shown as a nutrient row. (createdAt/upc were missing here once, which
+// made editing a guesstimate or branded entry scale its timestamp/UPC.)
 var NON_NUTRIENT_KEYS = [
   'id', 'date', 'foodId', 'foodName', 'servingName', 'quantity', 'name',
-  'guid', 'updated', 'deleted', 'type', 'mealId'
+  'guid', 'updated', 'deleted', 'type', 'mealId', 'createdAt', 'upc', 'note'
 ];
 
 var state = {
@@ -2097,6 +2100,15 @@ function buildDiaryRow(entry) {
   var name = document.createElement('span');
   name.className = 'food-row-name';
   name.textContent = entry.foodName;
+  // Just a marker that a note exists — the text itself is on the entry's
+  // edit screen, keeping rows one line tall at 240px.
+  if (entry.note) {
+    var noteMark = document.createElement('span');
+    noteMark.className = 'food-row-note-mark';
+    noteMark.textContent = ' ✎';
+    noteMark.setAttribute('aria-label', 'Has a note');
+    name.appendChild(noteMark);
+  }
 
   var serving = document.createElement('span');
   serving.className = 'food-row-serving';
@@ -2877,8 +2889,10 @@ function handleSpeakResponse(session, res) {
     endSpeakWithError(message || "Couldn't process that recording, please try again");
     return;
   }
-  var items = res.data.items;
-  if (!items.length) {
+  var items = res.data.items || [];
+  var recipe = res.data.recipe;
+  var hasRecipe = !!(recipe && Array.isArray(recipe.ingredients) && recipe.ingredients.length);
+  if (!items.length && !hasRecipe) {
     var heard = (res.data.transcript || '').trim();
     if (res.data.silent) endSpeakWithError("Didn't hear anything, check your microphone");
     else if (heard) endSpeakWithError('Heard "' + (heard.length > 60 ? heard.slice(0, 57) + '…' : heard) + '" but no foods');
@@ -2887,7 +2901,36 @@ function handleSpeakResponse(session, res) {
   }
   speak.session++;
   setSpeakState('idle');
-  commitSpeakItems(items, 0, { added: 0, estimated: 0 });
+  var counts = { added: 0, estimated: 0, recipe: null };
+  if (!hasRecipe) { commitSpeakItems(items, 0, counts); return; }
+  saveSpokenRecipe(recipe, function (saved, estimatedIngredients) {
+    counts.estimated += estimatedIngredients;
+    var eaten = Number(recipe.servingsEaten) > 0 ? Number(recipe.servingsEaten) : 1;
+    counts.recipe = { name: saved.name, servings: eaten };
+    addFoodToDiaryWithServing(saved, 'serving', eaten, function () {
+      commitSpeakItems(items, 0, counts);
+    }, null, function (entry) { if (recipe.note) entry.note = recipe.note; });
+  });
+}
+
+// The non-food parts of a Speak result, applied to an entry before it's
+// stored: the "Transcribed from: …" note, and a calorie number the speaker
+// said out loud (caloriesOverride) — calories become that number and every
+// other nutrient scales by the same ratio, so the macros stay consistent.
+function applySpeakExtras(entry, item) {
+  if (item.note) entry.note = item.note;
+  var override = Number(item.caloriesOverride);
+  if (!(override > 0)) return entry;
+  var current = Number(entry.calories) || 0;
+  if (current > 0) {
+    var ratio = override / current;
+    Object.keys(entry).forEach(function (key) {
+      if (NON_NUTRIENT_KEYS.indexOf(key) !== -1 || typeof entry[key] !== 'number') return;
+      entry[key] = round2(entry[key] * ratio);
+    });
+  }
+  entry.calories = round2(override);
+  return entry;
 }
 
 // Sequential, like commitDiaryBatch. Straight to the diary, no meal
@@ -2895,9 +2938,8 @@ function handleSpeakResponse(session, res) {
 function commitSpeakItems(items, index, counts) {
   if (index >= items.length) {
     showDiaryPanel();
-    var text = 'Added ' + counts.added + (counts.added === 1 ? ' item' : ' items');
-    if (counts.estimated) text += ' (' + counts.estimated + ' estimated)';
-    showStatus(text, false);
+    showStatus(speakSummaryText(counts), false);
+    if (counts.recipe) syncFoods();
     syncAfterDiaryMutation();
     return;
   }
@@ -2915,14 +2957,103 @@ function commitSpeakItems(items, index, counts) {
     food = { id: null, name: item.food.name, servings: item.food.servings, upc: item.food.upc };
   }
   if (food) {
-    addFoodToDiaryWithServing(food, item.servingName, item.quantity, next, null);
+    addFoodToDiaryWithServing(food, item.servingName, item.quantity, next, null, function (entry) {
+      applySpeakExtras(entry, item);
+    });
     return;
   }
   // A guess — or a matched food this device doesn't have (yet) — goes in
   // as a guesstimate with the server's calorie number.
   counts.estimated++;
   var name = item.kind === 'guess' ? (item.name || item.spoken) : (item.name || item.spoken || 'Unknown food');
-  dbAddDiaryEntry(buildGuesstimateEntry(name, Number(item.calories) || 0, null), next);
+  var guess = buildGuesstimateEntry(name, Number(item.calories) || 0, null);
+  if (item.note) guess.note = item.note;
+  dbAddDiaryEntry(guess, next);
+}
+
+// "Added 3 items (1 estimated)" / "Saved Scrambled Eggs, added 1 serving".
+function speakSummaryText(counts) {
+  var parts = [];
+  if (counts.recipe) {
+    var s = counts.recipe.servings;
+    parts.push('Saved ' + counts.recipe.name + ', added ' + formatQty(s) + (s === 1 ? ' serving' : ' servings'));
+  }
+  if (counts.added || !counts.recipe) {
+    var items = counts.added + (counts.added === 1 ? ' item' : ' items');
+    parts.push(counts.recipe ? '+ ' + items : 'Added ' + items);
+  }
+  var text = parts.join(' ');
+  if (counts.estimated) text += ' (' + counts.estimated + ' estimated)';
+  return text;
+}
+
+// A spoken recipe ("this is a recipe for scrambled eggs: 4 eggs, …, makes
+// 2 servings") becomes a normal saved recipe — the same record the Recipe
+// Builder makes (buildRecipeRecord), so it can be opened and fixed there.
+// Each matched ingredient is turned into the builder's ingredient shape:
+// a live link for a food this device has; otherwise a snapshot with the
+// serving baked in (addServingAsRecipeIngredient's pattern), and a
+// calories-only snapshot for a guess. Calls back with (recipe, number of
+// estimated ingredients).
+function saveSpokenRecipe(spoken, callback) {
+  var estimated = 0;
+  var ingredients = spoken.ingredients.map(function (item) {
+    var ingredient = spokenItemToIngredient(item);
+    if (ingredient.servingName === 'guess') estimated++;
+    return ingredient;
+  });
+  var totalGrams = Number(spoken.totalWeightG) > 0 ? Number(spoken.totalWeightG) : null;
+  var servingsCount = Number(spoken.servingsCount) > 0 ? Number(spoken.servingsCount) : 1;
+  var built = buildRecipeRecord(generateGuid(), spoken.name || 'Spoken recipe', ingredients, servingsCount, totalGrams);
+  dbBulkPutFoods([built.recipe], function () {
+    upsertStateFood(built.recipe);
+    callback(built.recipe, estimated);
+  });
+}
+
+function spokenItemToIngredient(item) {
+  var source = null;
+  if (item.kind === 'food' && item.foodId) {
+    var local = state.foodsById[item.foodId];
+    if (local && local.deleted !== true) source = local;
+  } else if (item.kind === 'branded' && item.food && item.food.servings && item.food.servings.length) {
+    source = { id: null, name: item.food.name, servings: item.food.servings, upc: item.food.upc };
+  }
+  var serving = source && (source.servings.filter(function (s) { return s.name === item.servingName; })[0] || null);
+  if (!serving) {
+    var calories = round2(Number(item.calories) || 0);
+    return {
+      foodId: null,
+      foodName: item.name || item.spoken || 'Unknown ingredient',
+      servingName: 'guess',
+      quantity: 1,
+      referenceServing: { name: 'guess', quantity: 1, calories: calories, fat: 0, carbohydrates: 0, protein: 0 }
+    };
+  }
+  var override = Number(item.caloriesOverride);
+  if (source.id && source.type !== 'recipe' && !(override > 0)) {
+    return { foodId: source.id, foodName: source.name, servingName: serving.name, quantity: item.quantity };
+  }
+  // Snapshot — a branded pick (nothing to link to), a nested recipe (the
+  // builder always snapshots those, which is what keeps recipes cycle-safe),
+  // or a food whose calories the speaker stated (the link would ignore
+  // their number).
+  var reference = Object.assign({}, serving);
+  if (override > 0) {
+    var current = serving.quantity ? (Number(serving.calories) || 0) * item.quantity / serving.quantity : 0;
+    if (current > 0) {
+      var ratio = override / current;
+      Object.keys(reference).forEach(function (key) {
+        if (key === 'name' || key === 'quantity' || typeof reference[key] !== 'number') return;
+        reference[key] = round2(reference[key] * ratio);
+      });
+    } else {
+      reference.calories = round2(override * serving.quantity / (item.quantity || 1));
+    }
+  }
+  var snapshot = { foodId: null, foodName: source.name, servingName: serving.name, quantity: item.quantity, referenceServing: reference };
+  if (source.upc) snapshot.upc = source.upc;
+  return snapshot;
 }
 
 document.getElementById('btn-speak').addEventListener('click', showSpeakPanel);
@@ -3199,9 +3330,12 @@ function finishDiaryBatch(committedCount) {
 // defaultServingForFood — falls back to the food's first serving if the
 // named one can't be found (shouldn't normally happen, but a serving
 // getting renamed after a mapping was created is possible).
-function addFoodToDiaryWithServing(food, servingName, quantity, callback, mealId) {
+// adjustEntry (optional): called with the built entry before it's stored —
+// Speak uses it to attach its note and apply a spoken calorie number.
+function addFoodToDiaryWithServing(food, servingName, quantity, callback, mealId, adjustEntry) {
   var serving = food.servings.filter(function (s) { return s.name === servingName; })[0] || food.servings[0];
   var entry = buildDiaryEntry(food, serving, quantity, mealId);
+  if (adjustEntry) adjustEntry(entry);
   dbAddDiaryEntry(entry, function (newId) {
     // See addFoodToDiaryDefault's identical guard for why.
     if (!food.id) { if (callback) callback(newId); return; }
@@ -3335,6 +3469,7 @@ function buildDiaryEntryFromBaseline(entry, baseline, qty) {
     deleted: false
   };
   if (entry.type) updated.type = entry.type;
+  if (entry.upc) updated.upc = entry.upc;
   Object.keys(baseline).forEach(function (key) {
     if (key === 'name' || key === 'quantity') return;
     updated[key] = round2(baseline[key] * scale);
@@ -3371,9 +3506,21 @@ function showServingsPanel(entry) {
   var mealsOn = getMealsEnabled();
   applyMealFieldVisibility('wrap-diary-meal', mealsOn);
   if (mealsOn) populateMealSelect(document.getElementById('input-meal'), entry.mealId, false);
+  setDiaryNoteField(true, entry.note || '');
 
   renderServingsPreview();
   setSoftkeys('Back', 'Save', 'Delete');
+}
+
+// The Note field only belongs to an existing diary entry (edit mode) — the
+// recipe-ingredient and add-confirm uses of this panel hide it. Free text,
+// user-editable; Speak pre-fills it with "Transcribed from: …".
+function setDiaryNoteField(visible, value) {
+  var wrap = document.getElementById('wrap-diary-note');
+  var input = document.getElementById('input-diary-note');
+  wrap.style.display = visible ? '' : 'none';
+  input.setAttribute('nav-selectable', visible ? 'true' : 'false');
+  input.value = visible ? (value || '') : '';
 }
 
 // When there's a backing food (the normal case), the baseline is one of
@@ -3467,6 +3614,16 @@ document.getElementById('input-serving-qty').addEventListener('keydown', functio
   }
 });
 
+// Enter (KaiOS center key) saves, same as the quantity field — the center
+// key is how you leave a text field on the phone. Shift+Enter still adds a
+// line break on a keyboard.
+document.getElementById('input-diary-note').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    servingsCenterAction();
+  }
+});
+
 document.getElementById('input-serving-name').addEventListener('change', renderServingsPreview);
 
 wireFocusForwardingWrapper('wrap-serving-name', 'input-serving-name');
@@ -3497,6 +3654,9 @@ function saveServingsEdit() {
   updated.mealId = getMealsEnabled()
     ? (document.getElementById('input-meal').value || null)
     : (state.editingEntry.mealId || null);
+  var note = document.getElementById('input-diary-note').value.trim();
+  if (note) updated.note = note;
+  else delete updated.note;
   dbUpdateDiaryEntry(state.editingEntry.id, updated, function () {
     if (!state.editingFood) { showDiaryPanel(); syncAfterDiaryMutation(); return; }
     rememberServing(state.editingFood.id, baseline.name, qty, function () {
@@ -3550,6 +3710,7 @@ function showRecipeIngredientQtyPanel(food) {
   // Must be explicit: this reuses panel-servings' shared DOM, which would
   // otherwise leak a stale meal picker in from a prior diary/diary-add use.
   applyMealFieldVisibility('wrap-diary-meal', false);
+  setDiaryNoteField(false);
 
   renderServingsPreview();
   setSoftkeys('Back', 'Add', '');
@@ -3597,6 +3758,7 @@ function showDiaryAddConfirmPanel(food, prefillServingName, prefillQuantity, onC
   var mealsOn = getMealsEnabled();
   applyMealFieldVisibility('wrap-diary-meal', mealsOn);
   if (mealsOn) populateMealSelect(document.getElementById('input-meal'), null, getRequireMealSelection());
+  setDiaryNoteField(false);
 
   renderServingsPreview();
   setSoftkeys('Back', 'Add', '');
@@ -4319,28 +4481,14 @@ function recipeBuilderCenterAction() {
   else moveFocus('down');
 }
 
-function submitRecipe() {
-  var name = document.getElementById('input-recipe-name').value.trim();
-  var servingsCount = parseFloat(document.getElementById('input-recipe-servings-count').value);
-  var ingredients = state.recipeBuilder.ingredients;
-
-  // Optional — empty is fine (no weight-based serving added), but a
-  // non-empty value that isn't a valid positive number is rejected rather
-  // than silently ignored.
-  var totalGramsRaw = document.getElementById('input-recipe-total-grams').value.trim();
-  var totalGrams = totalGramsRaw ? parseFloat(totalGramsRaw) : null;
-
-  if (!name) { showStatus('Recipe name is required', true); return; }
-  if (!ingredients.length) { showStatus('Add at least one ingredient', true); return; }
-  if (!servingsCount || servingsCount <= 0) { showStatus('Enter how many servings this makes', true); return; }
-  if (totalGramsRaw && (!totalGrams || totalGrams <= 0)) { showStatus('Total weight must be a positive number', true); return; }
-
-  // Same computation the live preview above already showed — degrades
-  // gracefully (skipped, not blocked) if a food/serving vanished locally
-  // since it was picked.
+// The saved recipe record, shared by the Recipe Builder (submitRecipe) and
+// Speak (saveSpokenRecipe). Returns { recipe, skipped } — skipped counts
+// ingredients whose food/serving vanished locally since they were picked
+// (left out of the totals rather than blocking the save).
+function buildRecipeRecord(id, name, ingredients, servingsCount, totalGrams) {
+  // Same computation the builder's live preview shows.
   var recipeTotals = computeRecipeTotals(ingredients);
   var totals = recipeTotals.totals;
-  var skipped = recipeTotals.skipped;
 
   var bakedServing = { name: 'serving', quantity: 1 };
   Object.keys(totals).forEach(function (key) { bakedServing[key] = round2(totals[key] / servingsCount); });
@@ -4357,19 +4505,42 @@ function submitRecipe() {
     recipeServings.push(gramsServing);
   }
 
-  var editingId = state.recipeBuilder.editingId;
-  var id = editingId || generateGuid();
-  var recipe = {
-    id: id,
-    name: name,
-    type: 'recipe',
-    servings: recipeServings,
-    ingredients: ingredients,
-    servingsCount: servingsCount,
-    source: 'local',
-    updated: nowSec(),
-    deleted: false
+  return {
+    recipe: {
+      id: id,
+      name: name,
+      type: 'recipe',
+      servings: recipeServings,
+      ingredients: ingredients,
+      servingsCount: servingsCount,
+      source: 'local',
+      updated: nowSec(),
+      deleted: false
+    },
+    skipped: recipeTotals.skipped
   };
+}
+
+function submitRecipe() {
+  var name = document.getElementById('input-recipe-name').value.trim();
+  var servingsCount = parseFloat(document.getElementById('input-recipe-servings-count').value);
+  var ingredients = state.recipeBuilder.ingredients;
+
+  // Optional — empty is fine (no weight-based serving added), but a
+  // non-empty value that isn't a valid positive number is rejected rather
+  // than silently ignored.
+  var totalGramsRaw = document.getElementById('input-recipe-total-grams').value.trim();
+  var totalGrams = totalGramsRaw ? parseFloat(totalGramsRaw) : null;
+
+  if (!name) { showStatus('Recipe name is required', true); return; }
+  if (!ingredients.length) { showStatus('Add at least one ingredient', true); return; }
+  if (!servingsCount || servingsCount <= 0) { showStatus('Enter how many servings this makes', true); return; }
+  if (totalGramsRaw && (!totalGrams || totalGrams <= 0)) { showStatus('Total weight must be a positive number', true); return; }
+
+  var editingId = state.recipeBuilder.editingId;
+  var built = buildRecipeRecord(editingId || generateGuid(), name, ingredients, servingsCount, totalGrams);
+  var recipe = built.recipe;
+  var skipped = built.skipped;
 
   dbBulkPutFoods([recipe], function () {
     upsertStateFood(recipe);

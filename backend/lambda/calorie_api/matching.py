@@ -295,6 +295,45 @@ def match_item(item, user_foods, catalog_foods, find_branded=None):
     return guess_result(item)
 
 
+# The text a Speak-logged diary entry's note starts with — the client shows
+# and stores it verbatim, so the prefix is defined only here.
+NOTE_PREFIX = "Transcribed from: "
+
+
+def transcribed_note(text):
+    text = " ".join(str(text or "").split())
+    return NOTE_PREFIX + text if text else ""
+
+
+# A calorie number the speaker said out loud is the truth for that item:
+# the matched food and serving are kept (for the name and macros), but its
+# calories become the stated number, and `caloriesOverride` tells the
+# client to scale the entry's other nutrients by the same ratio.
+def apply_stated_calories(result, stated):
+    stated = _positive(stated)
+    if stated is None:
+        return result
+    result = dict(result)
+    result["calories"] = round(stated)
+    if result["kind"] != "guess":
+        result["caloriesOverride"] = round(stated)
+    return result
+
+
+# match_item plus the Speak-specific extras: the "Transcribed from" note,
+# and a spoken calorie number winning over the matched food's own. When a
+# number was said, plausibility is judged against it (not the model's
+# estimate), so a food wildly off from what the speaker said becomes a
+# guesstimate at their number instead.
+def match_spoken_item(item, user_foods, catalog_foods, find_branded=None):
+    stated = _positive(item.get("stated_calories"))
+    if stated is not None:
+        item = {**item, "estimated_calories": stated}
+    result = apply_stated_calories(match_item(item, user_foods, catalog_foods, find_branded), stated)
+    result["note"] = transcribed_note(item.get("spoken_text") or item.get("name"))
+    return result
+
+
 def _try_branded(item, find_branded, q_tokens, est_cal):
     if not find_branded or not q_tokens:
         return None

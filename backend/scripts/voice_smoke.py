@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lambda"))
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")  # boto3 clients are built at import time; never called here
 
-from calorie_api.matching import match_item  # noqa: E402
+from calorie_api.matching import match_spoken_item  # noqa: E402
 from calorie_api.voice import extract_food_items  # noqa: E402
 
 S3_DIR = os.path.join(HERE, "..", "..", "s3")
@@ -53,14 +53,26 @@ def main():
     print("Transcript:", extracted["transcript"])
     print("Items:", json.dumps(extracted["items"], indent=2))
 
+    print("Recipe:", json.dumps(extracted["recipe"], indent=2))
+
     catalog = load_local_catalog()
+
+    def show(items):
+        for item in items:
+            r = match_spoken_item(item, [], catalog)
+            stated = " (stated)" if r.get("caloriesOverride") or item.get("stated_calories") else ""
+            if r["kind"] == "guess":
+                print(f"  {item['name']!r:50} -> GUESS {r['calories']} cal{stated}")
+            else:
+                print(f"  {item['name']!r:50} -> {r['name']} · {r['quantity']} {r['servingName']} · {r['calories']} cal{stated}")
+            print(f"      note: {r['note']}")
+
     print(f"\nMatches ({len(catalog)} catalog foods):")
-    for item in extracted["items"]:
-        r = match_item(item, [], catalog)
-        if r["kind"] == "guess":
-            print(f"  {item['name']!r:50} -> GUESS {r['calories']} cal")
-        else:
-            print(f"  {item['name']!r:50} -> {r['name']} · {r['quantity']} {r['servingName']} · {r['calories']} cal")
+    show(extracted["items"])
+    if extracted["recipe"]:
+        recipe = extracted["recipe"]
+        print(f"\nRecipe {recipe.get('name')!r}: makes {recipe.get('servings_count')}, ate {recipe.get('servings_eaten')}")
+        show(recipe["ingredients"])
 
 
 if __name__ == "__main__":

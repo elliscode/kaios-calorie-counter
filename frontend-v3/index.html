@@ -11,15 +11,15 @@
   <meta property="og:description" content="Track your daily intake across devices">
   <meta property="og:image" content="https://calories.elliscode.com/img/banner-og.png">
 
-  <link rel="stylesheet" href="css/root.css?v=3.0.50">
-  <link rel="stylesheet" href="css/header.css?v=3.0.50">
-  <link rel="stylesheet" href="css/softkey.css?v=3.0.50">
-  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.50">
-  <link rel="stylesheet" href="css/input.css?v=3.0.50">
-  <link rel="stylesheet" href="css/list.css?v=3.0.50">
-  <link rel="stylesheet" href="css/sheet.css?v=3.0.50">
-  <link rel="stylesheet" href="css/loader.css?v=3.0.50">
-  <link rel="stylesheet" href="css/speak.css?v=3.0.50">
+  <link rel="stylesheet" href="css/root.css?v=3.0.52">
+  <link rel="stylesheet" href="css/header.css?v=3.0.52">
+  <link rel="stylesheet" href="css/softkey.css?v=3.0.52">
+  <link rel="stylesheet" href="css/bottom-nav.css?v=3.0.52">
+  <link rel="stylesheet" href="css/input.css?v=3.0.52">
+  <link rel="stylesheet" href="css/list.css?v=3.0.52">
+  <link rel="stylesheet" href="css/sheet.css?v=3.0.52">
+  <link rel="stylesheet" href="css/loader.css?v=3.0.52">
+  <link rel="stylesheet" href="css/speak.css?v=3.0.52">
 </head>
 <body>
   <div id="root">
@@ -222,6 +222,10 @@
         <div class="input-wrap input-wrap-select" id="wrap-diary-meal" nav-selectable="true" style="display:none">
           <select id="input-meal"></select>
           <label for="input-meal">Meal</label>
+        </div>
+        <div class="input-wrap" id="wrap-diary-note" style="display:none">
+          <textarea id="input-diary-note" rows="2" placeholder=" " nav-selectable="false"></textarea>
+          <label for="input-diary-note">Note</label>
         </div>
 
         <div class="summary-table" id="servings-summary">
@@ -696,6 +700,6 @@
 
   </div>
   <script src="js/vendor/zxing.min.js"></script>
-  <script src="app.js?v=3.0.50"></script>
+  <script src="app.js?v=3.0.52"></script>
 </body>
 </html>
